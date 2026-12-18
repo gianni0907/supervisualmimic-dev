@@ -1,0 +1,31 @@
+<!-- Toy "robot": two spheres on 3 world-aligned slide joints each; joint position = sphere center.
+     Actuators come from the mjlab entity config. contype=2/conaffinity=1: no sphere-sphere contact.
+     priority=2: box-sphere contacts use the sphere friction. -->
+<mujoco model="spheres">
+  <default>
+    <joint type="slide" damping="5" limited="true"/>
+    <geom type="sphere" size="0.04" mass="0.5" contype="2" conaffinity="1" priority="2" friction="1.0 0.005 0.0001"/>
+  </default>
+
+  <asset>
+    <material name="sphere1" rgba="0.85 0.2 0.2 1" specular="0.6" shininess="0.8"/>
+    <material name="sphere2" rgba="0.2 0.35 0.85 1" specular="0.6" shininess="0.8"/>
+  </asset>
+
+  <worldbody>
+    <body name="base">
+      <body name="sphere1" gravcomp="1">
+        <joint name="s1_x" axis="1 0 0" range="-0.6 0.6"/>
+        <joint name="s1_y" axis="0 1 0" range="-0.6 0.6"/>
+        <joint name="s1_z" axis="0 0 1" range="0.04 0.9"/>
+        <geom name="sphere1" material="sphere1"/>
+      </body>
+      <body name="sphere2" gravcomp="1">
+        <joint name="s2_x" axis="1 0 0" range="-0.6 0.6"/>
+        <joint name="s2_y" axis="0 1 0" range="-0.6 0.6"/>
+        <joint name="s2_z" axis="0 0 1" range="0.04 0.9"/>
+        <geom name="sphere2" material="sphere2"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

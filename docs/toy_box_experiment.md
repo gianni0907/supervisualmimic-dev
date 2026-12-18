@@ -11,11 +11,13 @@
 
 ### 0.1 Hypotheses
 
-| | Claim | Needs a policy? |
+| | Claim | How tested |
 |---|---|---|
-| **H1** | A world model, given geometric probe features, predicts the motion of a free box accurately over H = 32 imagined steps in all regimes (free, pushed, held, resting, falling, switching) | **No** |
-| **H2** | BPTT through that model trains a privileged policy (sees box state) faster than PPO | yes |
-| **H3** | A depth encoder, trained jointly with the privileged encoder (shared decoder, latent alignment), extracts the same object information | yes |
+| **H1** | A world model, given geometric probe features, predicts the motion of a free box accurately over H = 32 imagined steps in all regimes (free, pushed, held, resting, falling, switching), including interactions the policy never performs | trained online with the policy (as SVM); measured on held-out test sets (§8) |
+| **H2** | BPTT through that model trains a privileged policy (sees box state) faster than PPO | same runs vs PPO (§9) |
+| **H3** | A depth encoder, trained jointly with the privileged encoder (shared decoder, latent alignment), extracts the same object information | §10 |
+
+As in SVM, the world model trains from a replay buffer filled by the current policy in the simulator; there is no offline dataset, and H1 and H2 come from the same runs.
 
 H3 depends on H1 (the task gradient for both encoders flows through the world model) **and** on observability (one depth frame has no velocity; the spheres can hide the box).
 
@@ -23,7 +25,7 @@ H3 depends on H1 (the task gradient for both encoders flows through the world mo
 
 | Priority | Items |
 |---|---|
-| **Must** | Phase A done (PHP5 reproduced); toy env; moving-box geometry layer with tests; E1 with variants a, a0, c; E2 on P1 + P2 (BPTT vs PPO, 3 seeds); E3 first signal on P2 (joint training + linear probe) |
+| **Must** | Phase A done (PHP5 reproduced); toy env; moving-box geometry layer with tests; E1 (world model measured inside the online P2 runs) with variants a, a0, c; E2 on P1 + P2 (BPTT vs PPO, 3 seeds); E3 first signal on P2 (joint training + linear probe) |
 | **Should** | E1-b (TGI-style force model); E2 on P3; E3 occlusion test and frame-stack ablation |
 | **Could** | P4 (reorient); ablations T3, T6, T7; gradient-cut experiments |
 
@@ -42,13 +44,13 @@ Italian holidays are marked; they are used for long unattended GPU runs. Each da
 | **Fri 18 Dec** | Install SVM (`install.sh`, `uv`). Launch PHP5 reproduction (`uv run svm train --clips php5`, ≈ 1.6 h). Meanwhile read `models.py`, `representations.py`, `terrain/boxes.py`, `terrain/features.py` (§3). | PHP5 run started; `NOTES.md` started |
 | Sat 19 – Sun 20 | (weekend) | — |
 | **Mon 21 Dec** | Check the PHP5 result against the paper (40/40). Read `runners/`, `learners/`, `replay_buffer.py`, renderer, `recipes.py`, `cli.py`, `tasks/`, baselines. Find the three "gate lines" (§3.3). | Phase A gate passed; `NOTES.md` complete |
-| **Tue 22 Dec** | Toy MJCF + mjlab task registration (§4). Sphere PD control, gravity compensation, box randomization, resets. Scripted exploration policies S1–S5 (§8.1). | Toy runs with 4,096 envs; scripted policies produce all regimes (check regime histogram) |
+| **Tue 22 Dec** | Toy MJCF + mjlab task registration (§4). Sphere PD control, gravity compensation, box randomization, resets. | Toy runs with 4,096 envs; scripted squeeze-lift holds the box without slip |
 | **Wed 23 Dec** | Moving-box geometry layer (§6): full-rotation SDF with gradients, three probe sets, unit tests vs MuJoCo. | All tests pass (§6.4) |
-| **Thu 24 Dec** | (Christmas Eve, half day) Toy state representation (§5): box as an extra body, velocity-increment prediction, analytic integration. Launch the E1 dataset collection (§8.2). | Dataset collection running |
-| Fri 25 – Sun 27 | (Christmas, St Stephen, weekend) Data collection finishes unattended. | — |
-| **Mon 28 Dec** | E1: train WM-a offline on the dataset (§7, §8); evaluation script by regime (§8.3). | First table of errors by regime and horizon |
-| **Tue 29 Dec** | E1: variants a0 and c; gradient check vs MuJoCo (§8.4). Decide the E1 gate (§8.5). | E1 gate decision written down |
-| **Wed 30 Dec** | E2 integration: privileged encoder for the toy in SVM's training loop; rewards and soft terminations for P1, P2 (§9). PPO baseline config. Launch P1 and P2, BPTT and PPO, 3 seeds each. | 12 runs launched |
+| **Thu 24 Dec** | (Christmas Eve, half day) Toy state representation (§5): box as an extra body, velocity-increment prediction, analytic integration. Scripted test policies; collect the scripted and random test sets (§8.2). | Test sets saved, every regime ≥ 5% |
+| Fri 25 – Sun 27 | (Christmas, St Stephen, weekend) | — |
+| **Mon 28 Dec** | Plug the toy into SVM's runner: task, P2 reward and soft terminations (§9.2), privileged encoder, replay schema. Launch the online P2 run with WM-a (§8.1). | Run training; world-model losses decreasing |
+| **Tue 29 Dec** | Evaluation script on the test sets (§8.3); launch WM-a0 and WM-c runs; gradient check vs MuJoCo (§8.4). Decide the E1 gate (§8.5). | E1 gate decision written down |
+| **Wed 30 Dec** | E2: P1 reward (§9.2), PPO baseline config. Launch the remaining P1 and P2 runs, BPTT and PPO, 3 seeds each. | 12 runs launched |
 | Thu 31 Dec – Sun 3 Jan | (New Year, weekend) E2 runs finish unattended. *Should:* E1-b in spare time. | — |
 | **Mon 4 Jan** | E2 analysis on P1 and P2 (§9.5). *Should:* launch P3 (BPTT + PPO). | E2 plots for P1, P2 |
 | **Tue 5 Jan** | E3 setup (§10): renderer for the toy, fixed camera, frame-stacked depth encoder, joint training on P2. Launch (3 seeds). | E3 runs launched |
@@ -146,7 +148,7 @@ Italian holidays are marked; they are used for long unattended GPU runs. Each da
 ### 4.3 Resets
 - **R-floor:** box at a random pose on the floor (yaw uniform, flat), spheres at random positions ≥ 10 cm from the box.
 - **R-squeezed:** box lifted 1–5 cm, spheres in contact on two opposite faces with squeeze targets (the T0 analogue; used for P2/P3 so no contact discovery is needed).
-- **R-mixed:** 50/50 of the two (for E1 data and later stages).
+- **R-mixed:** each env picks one of the two per episode, 50/50 (`p_squeezed`); used by the online E1 runs and the test sets.
 
 ---
 
@@ -210,58 +212,70 @@ Total 72 features, recomputed from the **imagined** state at every step. The nor
 
 **Common settings:**
 - MLP 3 × 2048, LN, GELU; 8-step autoregressive loss; Muon + Adam as in §2.5.
+- Trained online from SVM's replay buffer (§8.1), never from an offline dataset.
 - Optional penetration penalty: `w_pen · mean(relu(−d)²)` over φ_sb and φ_bs distances of the predicted states (start w_pen = 0; enable if penetration shows up).
 - For WM-b: + contact BCE (labels from MuJoCo contacts) + force loss in units of 100 N.
 
 ---
 
-## 8. E1: Can the world model learn the box? (H1, no policy; 24–29 Dec)
+## 8. E1: Can the world model learn the box? (H1; 28–29 Dec)
 
-### 8.1 Scripted exploration policies (sphere targets, + Gaussian noise σ = 0.01 m)
+The world model trains **online** inside the BPTT runs, as in SVM: no offline dataset, no separate world-model phase. E1 measures it on test data it never trains on, including interactions the policy never performs.
 
-| ID | Behaviour | Share |
+### 8.1 Training data (online, as in SVM)
+- **Replay buffer** (`replay_buffer.py`): 1,000 steps per env, filled by the current policy in the simulator, exploration noise included; replay ratio 16; imagined rollouts start from buffer states. SVM has no world-model warm-up; add one only if early imagined rollouts diverge.
+- **Reset R-mixed** in every E1 run: the squeezed half gives held-box states from iteration 0, before the policy can grasp; the floor half gives free, pushed and grasp-attempt states.
+- **Runs:** P2 squeeze-lift (§9.1) with R-mixed and BPTT, one run per variant (WM-a, a0, c), 1 seed each plus a second seed for the gate variant. The E2 runs log the same metrics.
+- **Buffer regime histogram** logged every evaluation (labels as in §8.2): shows what the world model actually trains on.
+
+### 8.2 Test sets (never trained on)
+Collected from the simulator with R-mixed, 512 envs × 1,000 steps each. Stored per step: full state, action, ξ, MuJoCo contact flags (sphere–box, box–floor, box–table), contact forces (for WM-b), regime label.
+
+| Set | Source | Question |
 |---|---|---|
-| S1 | random smooth targets (Ornstein–Uhlenbeck in the workspace) | 15% |
-| S2 | push: one sphere to a random point on a random face, then overshoot 5–15 cm through it (other sphere random) | 20% |
-| S3 | squeeze → lift (to 5–40 cm) → hold 1–3 s → open (drop) | 25% |
-| S4 | squeeze → lift → move to above the table → lower → release → retreat | 20% |
-| S5 | squeeze → lift → shake / tilt (sinusoidal targets, 0.5–2 Hz, opposite z offsets to rotate) → drop or place | 20% |
+| **on-policy** | fresh rollouts of the current policy at each evaluation, not inserted in the buffer | is the model accurate where the policy goes? |
+| **scripted** | the scripted policies below, sphere targets + Gaussian noise σ = 0.01 m | does it generalize to interactions the policy never does? |
+| **random** | smooth random targets (Ornstein–Uhlenbeck in the workspace) | contacts at random angles and speeds |
 
-The squeeze targets are 1–3 cm inside opposite faces (chosen across the box's shortest horizontal axis). Reset: R-mixed.
+Scripted policies (test only; squeeze targets 1–3 cm inside opposite faces, across the box's shortest horizontal axis):
+- push: one sphere to a random point on a random face, then 5–15 cm through it;
+- squeeze → lift (5–40 cm) → hold 1–3 s → open (drop);
+- squeeze → lift → move above the table → lower → release → retreat;
+- squeeze → lift → shake / tilt (sinusoidal targets, 0.5–2 Hz, opposite z offsets to rotate) → drop or place.
 
-### 8.2 Dataset
-- 4,096 environments × 1,000 steps (20 s at 50 Hz) ≈ 4.1 M transitions; hold out 10% of environments for evaluation.
-- Store per step: full state, action, ξ, MuJoCo contact flags (sphere–box, box–floor, box–table) and contact forces (for WM-b), and the **regime label**:
-  - **free**: no box contact with spheres, box resting or not;
-  - **pushed**: one or two sphere contacts, box touching the floor;
-  - **held**: both spheres in contact, box not touching the floor/table;
-  - **resting**: box on floor/table, no sphere contact, box speed < 1 cm/s;
-  - **falling**: no contacts at all;
-  - **switching**: the set of box contacts changes within the evaluated window.
-- **Check the regime histogram;** every regime should have ≥ 5% of windows (adjust S-shares otherwise).
+**Regime labels:**
+- **free**: no box contact with spheres, box resting or not;
+- **pushed**: one or two sphere contacts, box touching the floor;
+- **held**: both spheres in contact, box not touching the floor/table;
+- **resting**: box on floor/table, no sphere contact, box speed < 1 cm/s;
+- **falling**: no contacts at all;
+- **switching**: the set of box contacts changes within the evaluated window.
+
+Every regime should have ≥ 5% of windows in the scripted and random sets.
 
 ### 8.3 Evaluation protocol
-- Starting from every 4th state of the held-out episodes, roll out the world model on the **recorded actions** for 1, 8 and 32 steps (probes recomputed from its own predictions); drop windows with resets.
-- **Metrics, per regime and horizon:**
+- Every 500 iterations and at the end, on each test set: starting from every 4th state, roll out the world model on the **recorded actions** for 1, 8 and 32 steps (probes recomputed from its own predictions); drop windows with resets.
+- **Metrics, per test set, regime and horizon:**
   - box position error (cm), box rotation error (°), box velocity error;
   - sphere position error (cm);
   - **held-box drift**: change of the box pose relative to the sphere midpoint, predicted vs true (cm, °);
   - **resting drift**: predicted box displacement over 32 steps in the resting regime (cm);
   - **free-fall error**: predicted vs analytic vertical acceleration in the falling regime (m/s²);
   - **penetration**: fraction of predicted states with d < −5 mm (sphere–box, box–floor/table), and the mean depth.
-- **Output:** one table per variant (rows: regime × horizon), as SVM's Table 12.
+- **Generality gap:** scripted error / on-policy error, per regime, at 32 steps.
+- **Output:** one table per variant and test set (rows: regime × horizon), as SVM's Table 12; errors over training.
 
 ### 8.4 Gradient check (29 Dec; adapt `scripts/sim_jacobian.py`)
-- 1,500 held-out states, 250 per regime. Restore each in MuJoCo (CPU, double precision).
+- 1,500 states from the on-policy and scripted test sets, 250 per regime. Restore each in MuJoCo (CPU, double precision).
 - Replay the next 32 recorded actions; perturb the **first** action ±ε per action dimension (6), ε ∈ {0.001, 0.1} (in action units); central differences of the box state k = 1, 8, 32 steps ahead.
 - World model: autodiff of the same rollout (probes recomputed from predictions).
-- **Report:** median cosine similarity of `∂(box pos, box rot)/∂a_0`, model vs simulator, per regime and k; norm statistics (median, 99th percentile).
+- **Report:** median cosine similarity of `∂(box pos, box rot)/∂a_0`, model vs simulator, per test set, regime and k; norm statistics (median, 99th percentile).
 
 ### 8.5 E1 gate (decide on 29 Dec)
 
 Reference (SVM, robot root): 0.21–0.50 cm at 8 steps, 2.6–4.5 cm at 32 steps; gradient cosine 0.87–0.98 at 8 steps.
 
-| Criterion (WM-a or WM-c) | Pass |
+| Criterion (WM-a or WM-c, on-policy set) | Pass |
 |---|---|
 | held: box position error at 8 / 32 steps | ≤ 1 cm / ≤ 5 cm |
 | resting: drift over 32 steps | ≤ 1 cm |
@@ -269,9 +283,11 @@ Reference (SVM, robot root): 0.21–0.50 cm at 8 steps, 2.6–4.5 cm at 32 steps
 | penetration rate | ≤ 2% of states |
 | gradient cosine at 8 steps (held, pushed) | ≥ 0.8 |
 | WM-a vs WM-a0 | WM-a clearly better in pushed/held/switching |
+| scripted set: generality gap at 32 steps (held, pushed) | ≤ 2 |
 
 - **Pass** → E2 with the best variant.
-- **Fail** → diagnose (data balance, probe design, representation, WM-c/WM-b) through 4 Jan; report H1 as negative or partial if still failing.
+- **Fail on-policy** → diagnose (probe design, representation, WM-c/WM-b) through 4 Jan.
+- **Pass on-policy, fail scripted** → the model is only locally valid: try more exploration noise, a wider reset distribution, or a small share of scripted rollouts in the buffer; report H1 as partial if still failing.
 
 ---
 
@@ -298,6 +314,7 @@ Reference (SVM, robot root): 0.21–0.50 cm at 8 steps, 2.6–4.5 cm at 32 steps
 
 ### 9.3 Training
 - SVM's loop with one slot: the privileged encoder (MLP) reads `[box state in the reference frame, goal]` as the goal input; the decoder reads latent + proprio history.
+- The same runs give E1 (§8): the world model trains online and is measured on the test sets.
 - H = 32, critic on λ-returns (critic input: full state + ξ + all probes + goal), Muon, clipping as in §2.5. **No gradient cuts.**
 - **Log every iteration:** imagined return, simulator success, WM losses, **fraction of imagined steps after a would-be cut** (a contact onset or release detected as `ĉ_{t+1}(1 − ĉ_t) > 0.5` or the reverse), policy gradient norm.
 
@@ -363,7 +380,7 @@ SVM's `svm baseline ppo` settings adapted to the toy:
 - **Seeds:** 3 per configuration (E2, E3); E1 variants 1 seed + a second seed for the gate variant.
 - **Logging (wandb or similar):** config, git commit, GPU type, wall-clock, GPU-hours, simulator transitions; the metrics of §8.3, §9.3 and §10.4.
 - **Plots for the report:**
-  1. E1 error table + error vs horizon per regime (WM-a, a0, c[, b]).
+  1. E1 error table per test set + error vs horizon per regime + error over training (WM-a, a0, c[, b]); buffer regime histogram; generality gap.
   2. E1 gradient cosine vs horizon per regime.
   3. E2 success vs GPU-hours, BPTT vs PPO, P1 and P2 (P3).
   4. E2 fraction of steps after a would-be cut over training.
@@ -375,7 +392,7 @@ SVM's `svm baseline ppo` settings adapted to the toy:
 ## 13. Report for 10 Jan (outline)
 
 1. **Setup:** one paragraph + a figure of the toy.
-2. **H1:** error table by regime, gradient check, verdict against the §8.5 gate.
+2. **H1:** error table by regime and test set, generality gap, gradient check, verdict against the §8.5 gate.
 3. **H2:** BPTT vs PPO curves; speed-up at 80% success; failure modes.
 4. **H3:** depth vs privileged success; linear probe; occlusion.
 5. **Surprises and lessons** (data balance, representation, numerical issues).
@@ -397,10 +414,11 @@ SVM's `svm baseline ppo` settings adapted to the toy:
 |---|---|---|
 | Phase A setup issues (CUDA, mjlab, MuJoCo Warp versions) | install or run failures on 18 Dec | use the repo's `uv.lock`; ask in the repo issues; fall back to a smaller env count |
 | mjlab task registration more involved than expected | 22 Dec slips | start from an SVM task file and strip it down; keep the reference-motion machinery out |
-| Grasp physics unrealistic (slipping, jitter) | S3/S4 drop boxes unintentionally | condim 4/6, higher kp, softer solref/solimp, smaller box mass range |
-| Regimes unbalanced | few held/switching windows | change S-shares; longer holds |
+| Grasp physics unrealistic (slipping, jitter) | scripted grasps drop boxes unintentionally | condim 4/6, higher kp, softer solref/solimp, smaller box mass range |
+| Policy data too narrow | low on-policy error, high scripted error | more exploration noise; wider resets; small share of scripted rollouts in the buffer |
+| Policy never grasps from the floor | buffer holds held states only from the squeezed reset | raise `p_squeezed`; train P2 from R-squeezed first |
 | Resting drift / penetration in WM | E1 diagnostics | WM-c; penetration penalty; more resting data |
-| SVM loop assumes a reference motion (tracking reward, motion command) | E2 integration on 30 Dec takes longer | write the toy task's reward/termination as a separate module; bypass the motion command term; budget the whole of 30 Dec |
+| SVM loop assumes a reference motion (tracking reward, motion command) | runner integration on 28 Dec takes longer | write the toy task's reward/termination as a separate module; bypass the motion command term; budget the whole of 28 Dec |
 | Holidays reduce available days | less analysis time | launch long runs before each break; keep Must scope only |
 
 ## 15. What carries over to the main plan
