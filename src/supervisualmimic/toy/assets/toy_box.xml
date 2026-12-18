@@ -1,0 +1,63 @@
+<!-- Toy scene: two actuated spheres (3 slide joints each), one free box, floor, table.
+     Collision bits: spheres contype=2/conaffinity=1, so they hit box, floor and table but not each other. -->
+<mujoco model="toy_box">
+  <!-- cone/impratio as mjlab lift_cube; with the defaults a held box creeps out (2 kg falls at mu 0.8). -->
+  <option timestep="0.005" integrator="implicitfast" cone="elliptic" impratio="10"/>
+
+  <default>
+    <joint type="slide" damping="5" limited="true"/>
+    <position kp="1000" kv="50" forcelimited="true" forcerange="-60 60"/>
+    <geom contype="1" conaffinity="1" friction="0.8 0.005 0.0001"/>
+  </default>
+
+  <visual>
+    <headlight diffuse="0.5 0.5 0.5" ambient="0.25 0.25 0.25" specular="0 0 0"/>
+    <quality shadowsize="4096"/>
+  </visual>
+
+  <asset>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.55 0.7 0.85" rgb2="0.1 0.12 0.15" width="512" height="512"/>
+    <texture name="floor" type="2d" builtin="checker" rgb1="0.32 0.34 0.36" rgb2="0.24 0.26 0.28" width="512" height="512"/>
+    <texture name="wood" type="2d" builtin="flat" rgb1="0.55 0.38 0.22" rgb2="0.45 0.3 0.17" mark="random" random="0.15" width="256" height="256"/>
+    <material name="floor" texture="floor" texrepeat="8 8" reflectance="0.1"/>
+    <material name="wood" texture="wood" texrepeat="2 2"/>
+    <material name="cardboard" rgba="0.76 0.6 0.4 1"/>
+    <material name="sphere1" rgba="0.85 0.2 0.2 1" specular="0.6" shininess="0.8"/>
+    <material name="sphere2" rgba="0.2 0.35 0.85 1" specular="0.6" shininess="0.8"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0.5 -0.5 2.5" dir="-0.2 0.2 -1" diffuse="0.6 0.6 0.6" castshadow="true"/>
+    <geom name="floor" type="plane" size="2 2 0.1" material="floor"/>
+    <!-- Table: top at z = 0.4, 0.6 x 0.6 m, near edge at x = 0.25 (clear of a box squeezed at the origin). -->
+    <geom name="table" type="box" pos="0.55 0 0.2" size="0.3 0.3 0.2" material="wood"/>
+
+    <body name="box" pos="0 0 0.1">
+      <freejoint name="box"/>
+      <geom name="box" type="box" size="0.1 0.1 0.1" mass="1.0" conaffinity="3" material="cardboard"/>
+    </body>
+
+    <!-- Sphere center z is limited to [0.04, 0.9]: radius 0.04 keeps it above the floor. -->
+    <body name="sphere1" gravcomp="1">
+      <joint name="s1_x" axis="1 0 0" range="-0.6 0.6"/>
+      <joint name="s1_y" axis="0 1 0" range="-0.6 0.6"/>
+      <joint name="s1_z" axis="0 0 1" range="0.04 0.9"/>
+      <geom name="sphere1" type="sphere" size="0.04" mass="0.5" contype="2" friction="1.0 0.005 0.0001" material="sphere1"/>
+    </body>
+    <body name="sphere2" gravcomp="1">
+      <joint name="s2_x" axis="1 0 0" range="-0.6 0.6"/>
+      <joint name="s2_y" axis="0 1 0" range="-0.6 0.6"/>
+      <joint name="s2_z" axis="0 0 1" range="0.04 0.9"/>
+      <geom name="sphere2" type="sphere" size="0.04" mass="0.5" contype="2" friction="1.0 0.005 0.0001" material="sphere2"/>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <position name="s1_x" joint="s1_x"/>
+    <position name="s1_y" joint="s1_y"/>
+    <position name="s1_z" joint="s1_z"/>
+    <position name="s2_x" joint="s2_x"/>
+    <position name="s2_y" joint="s2_y"/>
+    <position name="s2_z" joint="s2_z"/>
+  </actuator>
+</mujoco>
