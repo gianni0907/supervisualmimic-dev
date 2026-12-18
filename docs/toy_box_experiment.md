@@ -156,18 +156,17 @@ Italian holidays are marked; they are used for long unattended GPU runs. Each da
 
 Model the box like SVM models the robot root: **predict velocity increments, integrate poses analytically**.
 
-- **Full state:** `[sphere1_pos(3), sphere2_pos(3), sphere1_vel(3), sphere2_vel(3), box_pos(3), box_quat(4), box_linvel(3), box_angvel(3)]` (28).
-- **Representation state (network input):**
-  - sphere positions and velocities relative to a reference frame;
-  - box position relative to the frame, box rotation in **6-D**, box linear velocity, box angular velocity in the **box frame**;
-  - box **up-direction** (gravity in the box frame, 3);
-  - box height above the floor (1).
+- **Full state** (SVM's gencoord layout, box as root, the six sphere slide joints as joints): `[box_pos(3), box_quat(4), sphere_pos(6), box_linvel(3), box_angvel(3), sphere_vel(6)]`, world frame (25).
+- **Representation state (network input, 31):**
+  - box height (1), gravity in the box frame (3), box linear and angular velocity in the **box frame** (3 + 3);
+  - sphere positions and velocities in the workspace frame (6 + 6);
+  - box world position (3) and rotation in **6-D** (6): unlike a robot root, the box's place relative to the spheres and the table matters.
 - **Reference frame:** fixed workspace frame (start). Ablation T3: frame at the midpoint of the two spheres, yaw-aligned.
-- **Prediction (network output):** `[Δv_s1(3), Δv_s2(3), Δv_box(3), Δω_box(3)]` (12).
-  - Sphere and box positions are integrated semi-implicitly; the box quaternion is integrated with the predicted angular velocity, as for the root in `apply_prediction`.
+- **Prediction (network output):** `[Δv_box(3), Δω_box(3), Δv_s1(3), Δv_s2(3)]` (12), box increments in the current box frame.
+  - Integration is SVM's gencoord `apply_prediction` unchanged: box pose semi-implicitly from the twist, sphere positions from their velocities; the box world pose in the rep state is recomputed from the integrated pose.
   - Free fall = constant `Δv_box = g · dt` (easy); resting = zero increments.
 - **Loss weights:** per block (sphere pos/vel, box pos, box rot, box vel/angvel), normalized by nominal errors as in `LOSS_WEIGHT_CONFIG`.
-- **Implementation:** a new `StateRepresentation` subclass (e.g. `ToyBoxRepresentation`), following `GenCoordRepresentation` / `MaxCoordRepresentation`.
+- **Implementation:** `toy/representation.py: ToyBoxRepresentation`, a `GenCoordRepresentation` subclass; loss blocks are gencoord's (box pose as root pose, sphere positions and velocities as joints).
 
 ---
 

@@ -55,11 +55,11 @@ def slip_report(
     if frames is not None:
       frames.append(env.render())
     if i == start:
-      gap0 = obs["full_state"][:, [2, 5]].mean(-1) - obs["full_state"][:, 14]
+      gap0 = obs["full_state"][:, [9, 12]].mean(-1) - obs["full_state"][:, 2]
   state, xi = obs["full_state"], obs["sim_context"]
   held = policy.held
-  slip = (state[:, [2, 5]].mean(-1) - state[:, 14] - gap0)[held]
-  rise = (state[:, 14] - policy.c0[:, 2])[held]
+  slip = (state[:, [9, 12]].mean(-1) - state[:, 2] - gap0)[held]
+  rise = (state[:, 2] - policy.c0[:, 2])[held]
   print(
     f"squeezed envs {int(held.sum())}/{env.num_envs}: lifted > 15 cm {(rise > 0.15).float().mean():.0%}"
   )
@@ -112,7 +112,7 @@ def main() -> None:
       frames.append(env.render())
   state = obs["full_state"]
   assert torch.isfinite(state).all(), "non-finite state after random actions"
-  assert (state[:, 14] > 0.03).all(), "box below the floor"
+  assert (state[:, 2] > 0.03).all(), "box below the floor"
   print("random actions across a reset: finite, box above floor: ok")
 
   if frames:

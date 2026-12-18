@@ -198,18 +198,16 @@ def sphere_vel(env: ManagerBasedRlEnv) -> torch.Tensor:
   return env.scene["robot"].data.joint_vel
 
 
-def box_state(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Box position, quaternion (wxyz), linear and angular velocity, world frame (13)."""
+def box_pose(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Box position and quaternion (wxyz), world frame (7)."""
   d = env.scene["box"].data
-  return torch.cat(
-    [
-      d.root_link_pos_w,
-      d.root_link_quat_w,
-      d.root_link_lin_vel_w,
-      d.root_link_ang_vel_w,
-    ],
-    -1,
-  )
+  return torch.cat([d.root_link_pos_w, d.root_link_quat_w], -1)
+
+
+def box_vel(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Box linear and angular velocity, world frame (6)."""
+  d = env.scene["box"].data
+  return torch.cat([d.root_link_lin_vel_w, d.root_link_ang_vel_w], -1)
 
 
 def sim_context(env: ManagerBasedRlEnv) -> torch.Tensor:
@@ -243,10 +241,12 @@ def toy_env_cfg(num_envs: int = 1, p_squeezed: float = 0.5) -> ManagerBasedRlEnv
     "sphere_vel": ObservationTermCfg(func=sphere_vel),
     "actions": ObservationTermCfg(func=last_action),
   }
+  # SVM's gencoord layout: box as root, sphere slide joints as joints (25).
   state_terms = {
+    "box_pose": ObservationTermCfg(func=box_pose),
     "sphere_pos": ObservationTermCfg(func=sphere_pos),
+    "box_vel": ObservationTermCfg(func=box_vel),
     "sphere_vel": ObservationTermCfg(func=sphere_vel),
-    "box": ObservationTermCfg(func=box_state),
   }
   box_geom = SceneEntityCfg("box", geom_names=("box",))
   sphere_geoms = SceneEntityCfg("robot", geom_names=("sphere1", "sphere2"))
