@@ -12,11 +12,14 @@ from mjlab.utils.lab_api.math import matrix_from_quat
 
 from supervisualmimic.terrain.boxes import signed_distance
 
-_SIGNS = torch.tensor(
-  [[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
-  + [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]],
-  dtype=torch.float32,
-)
+_SIGNS = [(sx, sy, sz) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)] + [
+  (1, 0, 0),
+  (-1, 0, 0),
+  (0, 1, 0),
+  (0, -1, 0),
+  (0, 0, 1),
+  (0, 0, -1),
+]
 """Box-frame offsets, in half sizes, of the 8 corners and the 6 face centers."""
 
 
@@ -58,7 +61,10 @@ def box_points(
   box_pos: torch.Tensor, box_quat: torch.Tensor, half_size: torch.Tensor
 ) -> torch.Tensor:
   """World positions (B, 14, 3) of the 8 corners and 6 face centers of the box."""
-  local = _SIGNS.to(half_size) * half_size.unsqueeze(-2)
+  hx, hy, hz = half_size.unbind(-1)
+  local = torch.stack(
+    [torch.stack([sx * hx, sy * hy, sz * hz], -1) for sx, sy, sz in _SIGNS], -2
+  )
   rot = matrix_from_quat(box_quat).unsqueeze(-3)
   return box_pos.unsqueeze(-2) + torch.einsum("...ij,...j->...i", rot, local)
 

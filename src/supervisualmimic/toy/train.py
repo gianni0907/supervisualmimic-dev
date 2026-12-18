@@ -1,0 +1,391 @@
+"""Online world-model + BPTT training of the two-sphere toy on squeeze-lift (P2).
+
+SVM's loop: the policy acts in the simulator, every transition goes to the replay
+buffer, the world model trains on buffer windows and the actor-critic trains on
+rollouts the world model imagines from buffer states.
+
+  uv run python -m supervisualmimic.toy.train --num-envs 4096
+  uv run python -m supervisualmimic.toy.train --no-probes   # world model without probes
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import tyro
+import wandb
+from mjlab.envs import ManagerBasedRlEnv
+from tensordict import TensorDict
+
+from supervisualmimic.learners.policy_learner import (
+  ActorCriticPolicyLearner,
+  ActorCriticPolicyLearnerCfg,
+)
+from supervisualmimic.learners.wm_learner import WorldModelLearner, WorldModelLearnerCfg
+from supervisualmimic.models import Dynamics, _CudaGraphNormalization, build_mlp
+from supervisualmimic.replay_buffer import FieldSpec, ReplayBuffer
+from supervisualmimic.runners.runner import Ratio
+from supervisualmimic.terrain.dynamic_box import toy_probes
+from supervisualmimic.toy.env_cfg import SPHERE_RADIUS, toy_env_cfg
+from supervisualmimic.toy.representation import ToyBoxRepresentation
+
+NUM_ACTIONS = 6
+XI_LOW = (0.1, 0.1, 0.1, 0.2, 0.4, 0.6)
+XI_HIGH = (0.3, 0.3, 0.3, 2.0, 1.0, 1.2)
+"""Ranges of the sim context: box sides (3), mass, box-floor and box-sphere friction."""
+TABLE = (0.55, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0, 0.6, 0.6, 0.4)
+"""The world's table as a ``terrain.boxes`` box: center, quaternion, full size."""
+GOAL_RANGE = (0.1, 0.4)
+"""Target lift of the box's lowest point above the floor (m)."""
+
+
+@dataclass
+class ToyTrainCfg:
+  num_envs: int = 4096
+  max_iterations: int = 20_000
+  probes: bool = True
+  """Whether the world model reads the probe features (False: the no-probe variant)."""
+  p_squeezed: float = 0.5
+  """Share of episodes that start with the box squeezed between the spheres."""
+  buffer_size: int = 1000
+  replay_ratio: int = 16
+  dynamics_hidden_dims: tuple[int, ...] = (2048, 2048, 2048)
+  actor_hidden_dims: tuple[int, ...] = (512, 256, 128)
+  critic_hidden_dims: tuple[int, ...] = (256, 128)
+  termination_softness: float = 0.05
+  log_interval: int = 10
+  save_interval: int = 1000
+  wandb_project: str = "supervisualmimic-toy"
+  run_name: str | None = None
+  device: str = "cuda:0"
+  wm: WorldModelLearnerCfg = field(
+    default_factory=lambda: WorldModelLearnerCfg(
+      nominal_error_joint_pos=0.01, nominal_error_joint_vel=0.1
+    )
+  )
+  policy: ActorCriticPolicyLearnerCfg = field(
+    default_factory=ActorCriticPolicyLearnerCfg
+  )
+
+
+class ToyProbe(nn.Module):
+  """The 72 probe features, in the ``terrain(aux, joint_pos, ids)`` form the world
+  model learner calls; ``ids`` holds the raw sim context (box sides first)."""
+
+  dim = 72
+
+  def __init__(self, device: str) -> None:
+    super().__init__()
+    self.register_buffer("table", torch.tensor(TABLE, device=device), persistent=False)
+
+  def forward(
+    self, aux: torch.Tensor, joint_pos: torch.Tensor, xi: torch.Tensor
+  ) -> torch.Tensor:
+    return toy_probes(
+      joint_pos.reshape(-1, 2, 3),
+      SPHERE_RADIUS,
+      aux[:, :3],
+      aux[:, 3:7],
+      0.5 * xi[:, :3],
+      self.table,
+    )
+
+
+class Actor(nn.Module):
+  """Normalized MLP from ``obs["actor"]`` to actions in [-1, 1]."""
+
+  def __init__(self, obs_dim: int, hidden_dims: tuple[int, ...]) -> None:
+    super().__init__()
+    self.norm = _CudaGraphNormalization(obs_dim)
+    self.norm.eval()
+    self.mlp = build_mlp(obs_dim, hidden_dims, NUM_ACTIONS)
+
+  def forward(self, obs: TensorDict) -> torch.Tensor:
+    return torch.tanh(self.mlp(self.norm(obs["actor"])))
+
+  def update_normalization(self, x: torch.Tensor) -> None:
+    self.norm.train()
+    self.norm.update(x)
+    self.norm.eval()
+
+
+def lift_reward(
+  rep_state: torch.Tensor,
+  probes: torch.Tensor,
+  goal: torch.Tensor,
+  xi: torch.Tensor,
+  action: torch.Tensor,
+  last_action: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Squeeze-lift reward (doc §9.2) and the lift of the box's lowest point (m)."""
+  g_b = rep_state[:, 1:4]
+  lift = rep_state[:, 0] - (g_b.abs() * 0.5 * xi[:, :3]).sum(-1)
+  sphere_box = 0.25 * probes[:, 0:2]
+  contact = torch.sigmoid((0.005 - sphere_box) / 0.005)
+  both = contact[:, 0] * contact[:, 1]
+  tilt_sq = 2.0 * (1.0 - g_b.abs().max(-1).values)
+  reward = (
+    2.0 * torch.exp(-((lift - goal[:, 0]) ** 2) / 0.05**2)
+    + 0.5 * both
+    + 0.5 * torch.exp(-tilt_sq / 0.3**2)
+    - 0.01 * (action - last_action).pow(2).sum(-1)
+  )
+  return reward, lift
+
+
+def box_out(aux: torch.Tensor, softness: float) -> torch.Tensor:
+  """Soft version of the env's box_out termination."""
+  error = torch.maximum(aux[:, :2].abs().max(-1).values, -aux[:, 2] / 0.1)
+  return torch.sigmoid((error - 1.0) / softness)
+
+
+class ToyImagination:
+  """World-model env for the policy learner: imagined rollouts from buffer states."""
+
+  def __init__(
+    self,
+    dynamics: Dynamics,
+    representation: ToyBoxRepresentation,
+    probe: ToyProbe,
+    wm_probes: bool,
+    replay_buffer: ReplayBuffer,
+    batch_size: int,
+    softness: float,
+  ) -> None:
+    self.dynamics = dynamics
+    self.representation = representation
+    self.probe = probe
+    self.wm_probes = wm_probes
+    self.replay_buffer = replay_buffer
+    self.num_envs = batch_size
+    self.num_actions = NUM_ACTIONS
+    self.softness = softness
+    self.max_step_reward = representation.dt * 3.0
+
+  def sample_initial_states(self) -> TensorDict:
+    return self.replay_buffer.sample(1, self.num_envs).squeeze(1)
+
+  def reset(self, batch: TensorDict) -> TensorDict:
+    full = batch["state"]
+    self.aux = self.representation.extract_aux_state(full).detach()
+    self.rep_state = self.representation.represent(full).detach()
+    self.last_actions = batch["prev_action"].detach()
+    self.sim_ctx, self.xi, self.goal = batch["sim_ctx"], batch["xi"], batch["goal"]
+    self._update_probes()
+    return self._obs()
+
+  def step(
+    self, actions: torch.Tensor
+  ) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:
+    feat = self.probes if self.wm_probes else None
+    self.aux, self.rep_state = self.dynamics(
+      self.rep_state, actions, self.aux, self.sim_ctx, feat
+    )
+    self._update_probes()
+    reward, _ = lift_reward(
+      self.rep_state, self.probes, self.goal, self.xi, actions, self.last_actions
+    )
+    self.last_actions = actions
+    term = box_out(self.aux, self.softness)
+    return self._obs(), reward * self.representation.dt, term, {}
+
+  def _update_probes(self) -> None:
+    joint_pos = self.representation.joint_pos(self.rep_state)
+    self.probes = self.probe(self.aux, joint_pos, self.xi)
+
+  def _obs(self) -> TensorDict:
+    actor = torch.cat([self.rep_state, self.goal], -1)
+    critic = torch.cat([actor, self.sim_ctx, self.probes], -1)
+    return TensorDict({"actor": actor, "critic": critic}, batch_size=[self.num_envs])
+
+
+def _sample_goal(n: int, device: str) -> torch.Tensor:
+  low, high = GOAL_RANGE
+  return low + (high - low) * torch.rand(n, 1, device=device)
+
+
+def _init_wandb(cfg: ToyTrainCfg, log_dir: Path) -> None:
+  mode = None
+  if "WANDB_MODE" not in os.environ and not wandb.api.api_key:
+    print("[INFO] No Weights & Biases login found: training without it.")
+    mode = "disabled"
+  wandb.init(
+    project=cfg.wandb_project,
+    name=cfg.run_name or log_dir.name,
+    config=asdict(cfg),
+    mode=mode,
+  )
+
+
+def train(cfg: ToyTrainCfg) -> None:
+  device = cfg.device
+  env = ManagerBasedRlEnv(toy_env_cfg(cfg.num_envs, cfg.p_squeezed), device=device)
+  decimation = env.cfg.decimation
+
+  rep = ToyBoxRepresentation(device).to(device)
+  rep.dt = env.step_dt
+  rep.substep_coeff = (decimation + 1) / (2 * decimation)
+  probe = ToyProbe(device)
+  dynamics = Dynamics(
+    rep,
+    NUM_ACTIONS,
+    len(XI_LOW),
+    torch.ones(NUM_ACTIONS, device=device),
+    torch.zeros(NUM_ACTIONS, device=device),
+    hidden_dims=cfg.dynamics_hidden_dims,
+    terrain_dim=probe.dim if cfg.probes else 0,
+  ).to(device)
+  xi_low = torch.tensor(XI_LOW, device=device)
+  xi_high = torch.tensor(XI_HIGH, device=device)
+
+  schema = {
+    "state": FieldSpec(rep.full_state_dim),
+    "action": FieldSpec(NUM_ACTIONS),
+    "prev_action": FieldSpec(NUM_ACTIONS),
+    "terminated": FieldSpec(dtype=torch.bool),
+    "truncated": FieldSpec(dtype=torch.bool),
+    "sim_ctx": FieldSpec(len(XI_LOW)),
+    "xi": FieldSpec(len(XI_LOW)),
+    "goal": FieldSpec(1),
+  }
+  buffer = ReplayBuffer(schema, cfg.buffer_size, cfg.num_envs, device)
+  # The learner reads the probe input under the key "terrain_id".
+  wm_learner = WorldModelLearner(
+    dynamics, rep, cfg.wm, device=device, terrain=probe if cfg.probes else None
+  )
+  imagination = ToyImagination(
+    dynamics,
+    rep,
+    probe,
+    cfg.probes,
+    buffer,
+    cfg.policy.batch_size,
+    cfg.termination_softness,
+  )
+  actor_dim = rep.rep_state_dim + 1
+  actor = Actor(actor_dim, cfg.actor_hidden_dims).to(device)
+  critic = build_mlp(actor_dim + len(XI_LOW) + probe.dim, cfg.critic_hidden_dims, 1).to(
+    device
+  )
+  learner = ActorCriticPolicyLearner(actor, critic, imagination, cfg.policy, device)
+
+  log_dir = Path("logs", "toy", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+  log_dir.mkdir(parents=True, exist_ok=False)
+  (log_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
+  _init_wandb(cfg, log_dir)
+  print(f"[INFO] Logging to {log_dir}")
+
+  should_train = Ratio(
+    cfg.num_envs
+    / cfg.wm.num_batches
+    / cfg.wm.batch_size
+    / cfg.wm.horizon
+    * cfg.replay_ratio
+  )
+  obs, _ = env.reset()
+  goal = _sample_goal(cfg.num_envs, device)
+  sums: dict[str, float] = {}
+  logs: dict[str, torch.Tensor] = {}
+  start = time.time()
+
+  for it in range(cfg.max_iterations):
+    with torch.inference_mode():
+      state = obs["full_state"]
+      xi = obs["sim_context"]
+      sim_ctx = 2.0 * (xi - xi_low) / (xi_high - xi_low) - 1.0
+      rep_state = rep.represent(state)
+      actor_obs = torch.cat([rep_state, goal], -1)
+      mean = actor(TensorDict({"actor": actor_obs}, batch_size=[cfg.num_envs]))
+      action = learner.explore(mean).clamp(-1.0, 1.0)
+      prev_action = env.action_manager.action.clone()
+      obs, _, terminated, truncated, _ = env.step(action)
+      dones = terminated | truncated
+      buffer.insert(
+        TensorDict(
+          {
+            "state": state,
+            "action": action,
+            "prev_action": prev_action,
+            "terminated": terminated & ~truncated,
+            "truncated": truncated,
+            "sim_ctx": sim_ctx,
+            "xi": xi,
+            "goal": goal,
+          },
+          batch_size=[cfg.num_envs],
+        )
+      )
+      next_state = obs["full_state"]
+      next_rep = rep.represent(next_state)
+      aux = rep.extract_aux_state(next_state)
+      reward, lift = lift_reward(
+        next_rep,
+        probe(aux, rep.joint_pos(next_rep), xi),
+        goal,
+        xi,
+        action,
+        prev_action,
+      )
+      alive = ~dones
+      step_stats = {
+        "Sim/reward": reward[alive].mean(),
+        "Sim/lift_error_cm": 100.0 * (lift - goal[:, 0])[alive].abs().mean(),
+        "Sim/success": ((lift - goal[:, 0]).abs() < 0.02)[alive].float().mean(),
+        "Sim/box_out": (terminated & ~truncated).float().mean(),
+      }
+      for k, v in step_stats.items():
+        sums[k] = sums.get(k, 0.0) + float(v)
+      goal = torch.where(dones[:, None], _sample_goal(cfg.num_envs, device), goal)
+
+    wm_learner.update_normalization(state.clone(), action.clone())
+    actor.update_normalization(actor_obs.clone())
+
+    for _ in range(should_train(it)):
+      if buffer.num_transitions < cfg.wm.horizon:
+        continue
+      data = (
+        buffer.sample(cfg.wm.horizon, cfg.wm.batch_size)
+        for _ in range(cfg.wm.num_batches)
+      )
+      logs.update(wm_learner.update(_as_terrain_ids(data)))
+      logs.update(learner.update())
+
+    if it % cfg.log_interval == 0 and it > 0:
+      elapsed = time.time() - start
+      row = {k: v / cfg.log_interval for k, v in sums.items()}
+      row |= {k: float(v) for k, v in logs.items()}
+      row["Perf/steps_per_s"] = cfg.log_interval * cfg.num_envs / elapsed
+      wandb.log(row, step=it)
+      print(
+        f"it {it:6d}  sim reward {row['Sim/reward']:.3f}  "
+        f"success {row['Sim/success']:.2f}  lift err {row['Sim/lift_error_cm']:.1f} cm  "
+        f"wm loss {row.get('Loss/state', float('nan')):.3f}  "
+        f"{row['Perf/steps_per_s']:.0f} steps/s"
+      )
+      sums.clear()
+      start = time.time()
+    if it % cfg.save_interval == 0 or it == cfg.max_iterations - 1:
+      torch.save({"dynamics": dynamics.state_dict()}, log_dir / "world_model.pt")
+      torch.save(actor.state_dict(), log_dir / "actor.pt")
+      torch.save(critic.state_dict(), log_dir / "critic.pt")
+
+  env.close()
+  wandb.finish()
+
+
+def _as_terrain_ids(data):
+  """Buffer windows with the raw sim context under the learner's probe key."""
+  for td in data:
+    td["terrain_id"] = td["xi"]
+    yield td
+
+
+if __name__ == "__main__":
+  train(tyro.cli(ToyTrainCfg))
