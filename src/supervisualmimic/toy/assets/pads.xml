@@ -1,0 +1,34 @@
+<!-- Toy "robot": two box pads, each on 3 world-aligned slide joints and a yaw hinge.
+     Joint position = pad center and heading. Pads are thin along their local x.
+     Actuators come from the mjlab entity config. contype=2/conaffinity=1: no pad-pad contact.
+     priority=2: box-pad contacts use the pad friction. -->
+<mujoco model="pads">
+  <default>
+    <joint type="slide" damping="5" limited="true"/>
+    <geom type="box" size="0.01 0.03 0.03" mass="0.5" contype="2" conaffinity="1" priority="2" friction="1.0 0.005 0.0001"/>
+  </default>
+
+  <asset>
+    <material name="pad1" rgba="0.85 0.2 0.2 1" specular="0.6" shininess="0.8"/>
+    <material name="pad2" rgba="0.2 0.35 0.85 1" specular="0.6" shininess="0.8"/>
+  </asset>
+
+  <worldbody>
+    <body name="base">
+      <body name="pad1" gravcomp="1">
+        <joint name="p1_x" axis="1 0 0" range="-0.6 0.6"/>
+        <joint name="p1_y" axis="0 1 0" range="-0.6 0.6"/>
+        <joint name="p1_z" axis="0 0 1" range="0.03 0.9"/>
+        <joint name="p1_yaw" type="hinge" axis="0 0 1" range="-3.1416 3.1416" damping="0.05" armature="0.005"/>
+        <geom name="pad1" material="pad1"/>
+      </body>
+      <body name="pad2" gravcomp="1">
+        <joint name="p2_x" axis="1 0 0" range="-0.6 0.6"/>
+        <joint name="p2_y" axis="0 1 0" range="-0.6 0.6"/>
+        <joint name="p2_z" axis="0 0 1" range="0.03 0.9"/>
+        <joint name="p2_yaw" type="hinge" axis="0 0 1" range="-3.1416 3.1416" damping="0.05" armature="0.005"/>
+        <geom name="pad2" material="pad2"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

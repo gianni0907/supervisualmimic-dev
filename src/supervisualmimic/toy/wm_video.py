@@ -12,12 +12,11 @@ from mjlab.envs import ManagerBasedRlEnv
 from tensordict import TensorDict
 
 from supervisualmimic.models import Dynamics
-from supervisualmimic.toy.env_cfg import toy_env_cfg
+from supervisualmimic.toy.env_cfg import PAD_HALF_SIZE, pad_pose, toy_env_cfg
 from supervisualmimic.toy.representation import ToyBoxRepresentation
 
 GHOST_BOX_RGBA = (0.1, 0.9, 0.3, 0.2)
-GHOST_SPHERE_RGBA = (1.0, 0.9, 0.1, 0.45)
-SPHERE_RADIUS = 0.04
+GHOST_PAD_RGBA = (1.0, 0.9, 0.1, 0.45)
 GHOST_MARGIN = 0.003
 
 
@@ -46,7 +45,7 @@ class WorldModelGhost:
   def step(
     self, state: torch.Tensor, action: torch.Tensor, xi: torch.Tensor
   ) -> torch.Tensor:
-    """Predicted full state (25,) after ``action`` from the sim ``state`` (1, 25)."""
+    """Predicted full state (29,) after ``action`` from the sim ``state`` (1, 29)."""
     if self.k % self.horizon == 0:
       self.aux, self.rs = self.rep.extract_aux_state(state), self.rep.represent(state)
     ctx = 2.0 * (xi - self.xi_low) / (self.xi_high - self.xi_low) - 1.0
@@ -85,7 +84,7 @@ def _add_geom(scene, geom_type, size, pos, mat, rgba) -> None:
 def render_with_ghost(
   env: ManagerBasedRlEnv, ghost: torch.Tensor | None, half_size: torch.Tensor
 ) -> np.ndarray:
-  """Render env 0 with the ghost full state (box pose, sphere positions) overlaid."""
+  """Render env 0 with the ghost full state (box pose, pad poses) overlaid."""
   renderer = env._offline_renderer
   renderer.update(env.sim.data)
   if ghost is not None:
@@ -101,14 +100,16 @@ def render_with_ghost(
       mat,
       GHOST_BOX_RGBA,
     )
-    for p in (s[7:10], s[10:13]):
+    pos, yaw = pad_pose(torch.from_numpy(s[7:15]))
+    for p, a in zip(pos.numpy(), yaw.numpy(), strict=True):
+      pad_mat = np.array([np.cos(a), -np.sin(a), 0, np.sin(a), np.cos(a), 0, 0, 0, 1])
       _add_geom(
         scene,
-        mujoco.mjtGeom.mjGEOM_SPHERE,
-        (SPHERE_RADIUS + GHOST_MARGIN, 0, 0),
+        mujoco.mjtGeom.mjGEOM_BOX,
+        np.array(PAD_HALF_SIZE) + GHOST_MARGIN,
         p,
-        np.eye(3).ravel(),
-        GHOST_SPHERE_RGBA,
+        pad_mat,
+        GHOST_PAD_RGBA,
       )
   return renderer.render()
 

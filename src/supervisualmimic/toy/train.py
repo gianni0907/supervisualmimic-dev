@@ -1,4 +1,4 @@
-"""Online world-model + BPTT training of the two-sphere toy on squeeze-lift (P2).
+"""Online world-model + BPTT training of the two-pad toy on squeeze-lift (P2).
 
 SVM's loop: the policy acts in the simulator, every transition goes to the replay
 buffer, the world model trains on buffer windows and the actor-critic trains on
@@ -34,14 +34,14 @@ from supervisualmimic.models import Dynamics, _CudaGraphNormalization, build_mlp
 from supervisualmimic.replay_buffer import FieldSpec, ReplayBuffer
 from supervisualmimic.runners.runner import Ratio
 from supervisualmimic.terrain.dynamic_box import toy_probes
-from supervisualmimic.toy.env_cfg import SPHERE_RADIUS, toy_env_cfg
+from supervisualmimic.toy.env_cfg import PAD_HALF_SIZE, pad_pose, toy_env_cfg
 from supervisualmimic.toy.representation import ToyBoxRepresentation
 from supervisualmimic.toy.wm_video import WorldModelGhost, render_with_ghost
 
-NUM_ACTIONS = 6
-XI_LOW = (0.1, 0.1, 0.1, 0.2, 0.4, 0.6)
+NUM_ACTIONS = 8
+XI_LOW = (0.08, 0.08, 0.08, 0.2, 0.4, 0.6)
 XI_HIGH = (0.3, 0.3, 0.3, 2.0, 1.0, 1.2)
-"""Ranges of the sim context: box sides (3), mass, box-floor and box-sphere friction."""
+"""Ranges of the sim context: box sides (3), mass, box-floor and box-pad friction."""
 TABLE = (0.55, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0, 0.6, 0.6, 0.4)
 """The world's table as a ``terrain.boxes`` box: center, quaternion, full size."""
 GOAL_RANGE = (0.1, 0.4)
@@ -55,7 +55,7 @@ class ToyTrainCfg:
   probes: bool = True
   """Whether the world model reads the probe features (False: the no-probe variant)."""
   p_squeezed: float = 0.5
-  """Share of episodes that start with the box squeezed between the spheres."""
+  """Share of episodes that start with the box squeezed between the pads."""
   episode_length_s: float = 10.0
   buffer_size: int = 1000
   replay_ratio: int = 16
@@ -90,13 +90,18 @@ class ToyProbe(nn.Module):
   def __init__(self, device: str) -> None:
     super().__init__()
     self.register_buffer("table", torch.tensor(TABLE, device=device), persistent=False)
+    self.register_buffer(
+      "pad_half", torch.tensor(PAD_HALF_SIZE, device=device), persistent=False
+    )
 
   def forward(
     self, aux: torch.Tensor, joint_pos: torch.Tensor, xi: torch.Tensor
   ) -> torch.Tensor:
+    pos, yaw = pad_pose(joint_pos)
     return toy_probes(
-      joint_pos.reshape(-1, 2, 3),
-      SPHERE_RADIUS,
+      pos,
+      yaw,
+      self.pad_half,
       aux[:, :3],
       aux[:, 3:7],
       0.5 * xi[:, :3],
@@ -146,15 +151,17 @@ def lift_reward_terms(
   """Weighted terms of the squeeze-lift reward and the lift of the box's lowest point."""
   g_b = rep_state[:, 1:4]
   lift = rep_state[:, 0] - (g_b.abs() * 0.5 * xi[:, :3]).sum(-1)
-  sphere_box = 0.25 * probes[:, 0:2]
-  contact = torch.sigmoid((0.005 - sphere_box) / 0.005)
-  both = contact[:, 0] * contact[:, 1]
+  pad_box = 0.25 * probes[:, 0:2]
+  contact = torch.sigmoid((0.005 - pad_box) / 0.005)
+  # Box surface normal at each pad's contact: side face when it is near horizontal.
+  side = torch.sigmoid((0.5 - probes[:, 4:8:3].abs()) / 0.1)
+  grip = contact[:, 0] * contact[:, 1] * side[:, 0] * side[:, 1]
   error_sq = (lift - goal[:, 0]) ** 2
   terms = {
-    "lift_wide": 1.0 * torch.exp(-error_sq / 0.25**2),
-    "lift_narrow": 1.0 * torch.exp(-error_sq / 0.05**2),
-    "approach": 0.5 * torch.exp(-(sphere_box.clamp(min=0.0) ** 2) / 0.2**2).mean(-1),
-    "contact": 0.5 * both,
+    "lift_wide": 1.0 * grip * torch.exp(-error_sq / 0.25**2),
+    "lift_narrow": 1.0 * grip * torch.exp(-error_sq / 0.05**2),
+    "approach": 0.5 * torch.exp(-(pad_box.clamp(min=0.0) ** 2) / 0.2**2).mean(-1),
+    "contact": 0.5 * grip,
     "action_rate": -0.01 * (action - last_action).pow(2).sum(-1),
   }
   return terms, lift

@@ -1,4 +1,4 @@
-"""Toy mjlab task: two actuated spheres and a free box (docs/toy_box_experiment.md, section 4).
+"""Toy mjlab task: two actuated box pads and a free box (docs/toy_box_experiment.md, section 4).
 
 All envs share one origin (no terrain); every position below is in that frame.
 """
@@ -16,6 +16,7 @@ from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
 from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import dr, last_action, time_out
 from mjlab.envs.mdp.actions.actions import BaseAction, BaseActionCfg
+from mjlab.envs.mdp.dr.geom import _recompute_geom_bounds
 from mjlab.managers.event_manager import (
   EventTermCfg,
   RecomputeLevel,
@@ -29,9 +30,22 @@ from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.viewer import ViewerConfig
 
 ASSETS = Path(__file__).parent / "assets"
-SPHERE_RADIUS = 0.04
+PAD_HALF_SIZE = (0.01, 0.03, 0.03)
+"""Pad half sizes; the pad is thin along its local x, the squeeze direction."""
+PAD_REACH = math.sqrt(sum(h * h for h in PAD_HALF_SIZE))
+"""Pad center to corner distance (m)."""
+JOINTS_PER_PAD = 4
+"""x, y, z (m) and yaw (rad) of each pad."""
 MAX_STEP = 0.05
-"""Largest sphere target offset per policy step (m)."""
+"""Largest pad position target offset per policy step (m)."""
+MAX_YAW_STEP = 0.25
+"""Largest pad yaw target offset per policy step (rad)."""
+
+
+def pad_pose(joint_pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+  """Pad centers (..., 2, 3) and yaws (..., 2) from the 8 joint positions."""
+  q = joint_pos.unflatten(-1, (2, JOINTS_PER_PAD))
+  return q[..., :3], q[..., 3]
 
 
 # Scene.
@@ -39,20 +53,28 @@ MAX_STEP = 0.05
 
 def _robot_cfg() -> EntityCfg:
   start = {
-    "s1_x": -0.35,
-    "s1_y": -0.25,
-    "s1_z": 0.3,
-    "s2_x": -0.35,
-    "s2_y": 0.25,
-    "s2_z": 0.3,
+    "p1_x": -0.35,
+    "p1_y": -0.25,
+    "p1_z": 0.3,
+    "p1_yaw": 0.0,
+    "p2_x": -0.35,
+    "p2_y": 0.25,
+    "p2_z": 0.3,
+    "p2_yaw": 0.0,
   }
   return EntityCfg(
-    spec_fn=lambda: mujoco.MjSpec.from_file(str(ASSETS / "spheres.xml")),
+    spec_fn=lambda: mujoco.MjSpec.from_file(str(ASSETS / "pads.xml")),
     init_state=EntityCfg.InitialStateCfg(joint_pos=start),
     articulation=EntityArticulationInfoCfg(
       actuators=(
         BuiltinPositionActuatorCfg(
-          target_names_expr=(".*",), stiffness=1000.0, damping=50.0, effort_limit=60.0
+          target_names_expr=(".*_[xyz]",),
+          stiffness=1000.0,
+          damping=50.0,
+          effort_limit=60.0,
+        ),
+        BuiltinPositionActuatorCfg(
+          target_names_expr=(".*_yaw",), stiffness=20.0, damping=1.0, effort_limit=5.0
         ),
       )
     ),
@@ -63,7 +85,7 @@ def _box_spec() -> mujoco.MjSpec:
   spec = mujoco.MjSpec()
   body = spec.worldbody.add_body(name="box")
   body.add_freejoint(name="box")
-  # priority=1: box-floor/table contacts use the box friction; conaffinity=3: spheres hit it.
+  # priority=1: box-floor/table contacts use the box friction; conaffinity=3: pads hit it.
   body.add_geom(
     name="box",
     type=mujoco.mjtGeom.mjGEOM_BOX,
@@ -89,13 +111,13 @@ def _add_world(spec: mujoco.MjSpec) -> None:
 
 
 @dataclass(kw_only=True)
-class SphereDeltaActionCfg(BaseActionCfg):
-  def build(self, env: ManagerBasedRlEnv) -> SphereDeltaAction:
-    return SphereDeltaAction(self, env)
+class PadDeltaActionCfg(BaseActionCfg):
+  def build(self, env: ManagerBasedRlEnv) -> PadDeltaAction:
+    return PadDeltaAction(self, env)
 
 
-class SphereDeltaAction(BaseAction):
-  """Target = sphere position at the start of the step + scale * clip(action, -1, 1).
+class PadDeltaAction(BaseAction):
+  """Target = pad joint position at the start of the step + scale * clip(action, -1, 1).
 
   The target is held over the substeps and clipped to the joint (workspace) limits.
   """
@@ -114,6 +136,26 @@ class SphereDeltaAction(BaseAction):
 
 
 # Events.
+
+
+@requires_model_fields("geom_size", "geom_rbound", "geom_aabb")
+def near_cube_box_size(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  half_range: tuple[float, float],
+  aspect_range: tuple[float, float],
+) -> None:
+  """Box half sizes = one base half size per env times a factor per axis."""
+  env_ids = (
+    torch.arange(env.num_envs, device=env.device) if env_ids is None else env_ids
+  )
+  n = len(env_ids)
+  gid = env.scene["box"].indexing.geom_ids[0]
+  base = torch.empty(n, 1, device=env.device).uniform_(*half_range)
+  factor = torch.empty(n, 3, device=env.device).uniform_(*aspect_range)
+  env.sim.model.geom_size[env_ids, gid] = base * factor
+  # ponytail: mjlab private helper; keeps the broadphase bounds in step with the size.
+  _recompute_geom_bounds(env, env_ids.int(), torch.tensor([gid], device=env.device))
 
 
 @requires_model_fields("body_mass", "body_inertia", recompute=RecomputeLevel.set_const)
@@ -145,8 +187,9 @@ def reset_toy(
 ) -> None:
   """R-mixed reset: R-squeezed with probability p_squeezed, else R-floor.
 
-  R-floor: box flat on the floor, random yaw; spheres >= 10 cm from the box, on its -x side.
-  R-squeezed: box lifted by lift_range, spheres on the faces across its shorter
+  R-floor: box flat on the floor, random yaw; pads >= 10 cm from the box, on its -x side,
+  random yaw.
+  R-squeezed: box lifted by lift_range, pads flat on the faces across its shorter
   horizontal axis: pressed in by press_range with probability p_pressed, else touching.
   """
   env_ids = (
@@ -171,12 +214,14 @@ def reset_toy(
   use_x = half[:, 0] <= half[:, 1]
   ang = yaw + torch.where(use_x, 0.0, math.pi / 2)
   press = torch.where(torch.rand(n, device=dev) < p_pressed, uniform(*press_range), 0.0)
-  reach = torch.where(use_x, half[:, 0], half[:, 1]) + SPHERE_RADIUS - press
+  reach = torch.where(use_x, half[:, 0], half[:, 1]) + PAD_HALF_SIZE[0] - press
   side = torch.stack([torch.cos(ang), torch.sin(ang), zeros], -1) * reach[:, None]
   center = torch.cat([xy, z[:, None]], -1)
   pos_squeezed = torch.stack([center + side, center - side], 1)
+  pad_yaw = torch.remainder(ang + math.pi / 2, math.pi) - math.pi / 2
+  yaw_squeezed = pad_yaw[:, None].expand(n, 2)
 
-  radius = half[:, :2].norm(dim=-1) + 0.1 + SPHERE_RADIUS
+  radius = half[:, :2].norm(dim=-1) + 0.1 + PAD_REACH
   phi = uniform(math.pi / 2, 3 * math.pi / 2, n, 2)
   pos_floor = torch.stack(
     [
@@ -186,18 +231,23 @@ def reset_toy(
     ],
     -1,
   )
-  pos = torch.where(squeezed[:, None, None], pos_squeezed, pos_floor).reshape(n, 6)
-  robot.write_joint_state_to_sim(pos, torch.zeros_like(pos), env_ids=env_ids)
+  pos = torch.where(squeezed[:, None, None], pos_squeezed, pos_floor)
+  pad_yaws = torch.where(
+    squeezed[:, None], yaw_squeezed, uniform(-math.pi, math.pi, n, 2)
+  )
+  q = torch.cat([pos, pad_yaws[..., None]], -1).reshape(n, 2 * JOINTS_PER_PAD)
+  robot.write_joint_state_to_sim(q, torch.zeros_like(q), env_ids=env_ids)
 
 
 # Observations and terminations.
 
 
-def sphere_pos(env: ManagerBasedRlEnv) -> torch.Tensor:
+def pad_pos(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Pad joint positions: x, y, z, yaw per pad (8)."""
   return env.scene["robot"].data.joint_pos
 
 
-def sphere_vel(env: ManagerBasedRlEnv) -> torch.Tensor:
+def pad_vel(env: ManagerBasedRlEnv) -> torch.Tensor:
   return env.scene["robot"].data.joint_vel
 
 
@@ -214,7 +264,7 @@ def box_vel(env: ManagerBasedRlEnv) -> torch.Tensor:
 
 
 def sim_context(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Box side lengths (3), box mass, box-floor friction, box-sphere friction (6)."""
+  """Box side lengths (3), box mass, box-floor friction, box-pad friction (6)."""
   box, robot = env.scene["box"], env.scene["robot"]
   gid, bid = box.indexing.geom_ids[0], box.indexing.body_ids[0]
   sid = robot.indexing.geom_ids[0]
@@ -242,24 +292,24 @@ def toy_env_cfg(
   num_envs: int = 1, p_squeezed: float = 0.5, episode_length_s: float = 10.0
 ) -> ManagerBasedRlEnvCfg:
   actor_terms = {
-    "sphere_pos": ObservationTermCfg(func=sphere_pos),
-    "sphere_vel": ObservationTermCfg(func=sphere_vel),
+    "pad_pos": ObservationTermCfg(func=pad_pos),
+    "pad_vel": ObservationTermCfg(func=pad_vel),
     "actions": ObservationTermCfg(func=last_action),
   }
-  # SVM's gencoord layout: box as root, sphere slide joints as joints (25).
+  # SVM's gencoord layout: box as root, pad joints as joints (29).
   state_terms = {
     "box_pose": ObservationTermCfg(func=box_pose),
-    "sphere_pos": ObservationTermCfg(func=sphere_pos),
+    "pad_pos": ObservationTermCfg(func=pad_pos),
     "box_vel": ObservationTermCfg(func=box_vel),
-    "sphere_vel": ObservationTermCfg(func=sphere_vel),
+    "pad_vel": ObservationTermCfg(func=pad_vel),
   }
   box_geom = SceneEntityCfg("box", geom_names=("box",))
-  sphere_geoms = SceneEntityCfg("robot", geom_names=("sphere1", "sphere2"))
+  pad_geoms = SceneEntityCfg("robot", geom_names=("pad1", "pad2"))
   events = {
     "box_size": EventTermCfg(
-      func=dr.geom_size,
+      func=near_cube_box_size,
       mode="startup",
-      params={"asset_cfg": box_geom, "operation": "abs", "ranges": (0.05, 0.15)},
+      params={"half_range": (0.05, 0.125), "aspect_range": (0.85, 1.15)},
     ),
     "box_mass": EventTermCfg(
       func=box_mass_from_size, mode="startup", params={"mass_range": (0.2, 2.0)}
@@ -274,11 +324,11 @@ def toy_env_cfg(
         "ranges": (0.4, 1.0),
       },
     ),
-    "sphere_friction": EventTermCfg(
+    "pad_friction": EventTermCfg(
       func=dr.geom_friction,
       mode="startup",
       params={
-        "asset_cfg": sphere_geoms,
+        "asset_cfg": pad_geoms,
         "operation": "abs",
         "axes": [0],
         "ranges": (0.6, 1.2),
@@ -307,8 +357,10 @@ def toy_env_cfg(
       "sim_context": ObservationGroupCfg({"xi": ObservationTermCfg(func=sim_context)}),
     },
     actions={
-      "spheres": SphereDeltaActionCfg(
-        entity_name="robot", actuator_names=(".*",), scale=MAX_STEP
+      "pads": PadDeltaActionCfg(
+        entity_name="robot",
+        actuator_names=(".*",),
+        scale={".*_[xyz]": MAX_STEP, ".*_yaw": MAX_YAW_STEP},
       )
     },
     events=events,
@@ -327,8 +379,8 @@ def toy_env_cfg(
       width=640,
     ),
     sim=SimulationCfg(
-      nconmax=55,
-      njmax=600,
+      nconmax=80,
+      njmax=900,
       mujoco=MujocoCfg(
         timestep=0.005, iterations=10, ls_iterations=20, cone="elliptic", impratio=10
       ),

@@ -1,4 +1,4 @@
-"""World-model state representation of the two-sphere toy."""
+"""World-model state representation of the two-pad toy."""
 
 from __future__ import annotations
 
@@ -17,17 +17,17 @@ if TYPE_CHECKING:
 
   from supervisualmimic.sim_context import SimContext
 
-NUM_JOINTS = 6
+NUM_JOINTS = 8
 
 
 class ToyBoxRepresentation(GenCoordRepresentation):
-  """Gencoord with the box as root and the six sphere slide joints as joints.
+  """Gencoord with the box as root and the eight pad joints (x, y, z, yaw per pad).
 
-  Full state: [box_pos(3), box_quat(4), sphere_pos(6), box_lin_vel(3),
-  box_ang_vel(3), sphere_vel(6)], world frame (25).
-  Rep state:  [z(1), g_b(3), v_b(3), w_b(3), sphere_pos(6), sphere_vel(6),
-  box_pos(3), box_rot6d(6)] (31): the gencoord state plus the box world pose.
-  Prediction: [Δv_b(3), Δw_b(3), Δsphere_vel(6)] (12), as gencoord.
+  Full state: [box_pos(3), box_quat(4), pad_pos(8), box_lin_vel(3),
+  box_ang_vel(3), pad_vel(8)], world frame (29).
+  Rep state:  [z(1), g_b(3), v_b(3), w_b(3), pad_pos(8), pad_vel(8),
+  box_pos(3), box_rot6d(6)] (35): the gencoord state plus the box world pose.
+  Prediction: [Δv_b(3), Δw_b(3), Δpad_vel(8)] (14), as gencoord.
   """
 
   def __init__(self, device: torch.device | str = "cpu"):

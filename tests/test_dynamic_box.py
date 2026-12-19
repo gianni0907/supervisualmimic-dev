@@ -5,7 +5,13 @@ import numpy as np
 import torch
 from mjlab.utils.lab_api.math import matrix_from_quat
 
-from supervisualmimic.terrain.dynamic_box import box_points, box_sdf, toy_probes
+from supervisualmimic.terrain.dynamic_box import (
+  box_points,
+  box_sdf,
+  pad_box_distance,
+  toy_probes,
+  yaw_quat,
+)
 
 _PROBE_RADIUS = 1e-3
 _XML = f"""
@@ -19,6 +25,16 @@ _XML = f"""
 </mujoco>
 """
 _TABLE = torch.tensor([0.55, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0, 0.6, 0.6, 0.4])
+_PAD_HALF = (0.01, 0.03, 0.03)
+_PAD_HALF_T = torch.tensor(_PAD_HALF)
+_PAD_XML = f"""
+<mujoco>
+  <worldbody>
+    <body name="box" mocap="true"><geom name="box" type="box" size="1 1 1"/></body>
+    <body name="pad" mocap="true"><geom name="pad" type="box" size="{" ".join(map(str, _PAD_HALF))}"/></body>
+  </worldbody>
+</mujoco>
+"""
 
 
 def _random_boxes(n: int, gen: torch.Generator) -> tuple[torch.Tensor, ...]:
@@ -68,20 +84,68 @@ def test_box_sdf_gradient_matches_finite_differences():
   )
 
 
-def test_sphere_touching_face():
-  dist, normal = box_sdf(
-    torch.tensor([[0.14, 0.0, 0.0]]),
-    torch.zeros(1, 3),
-    torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
-    torch.full((1, 3), 0.1),
+def _pad_distance(pad_pos, pad_yaw, box_pos, box_quat, half):
+  n = pad_pos.shape[0]
+  pad_half = pad_pos.new_tensor(_PAD_HALF).expand(n, 1, 3)
+  return pad_box_distance(
+    pad_pos[:, None], yaw_quat(pad_yaw)[:, None], pad_half, box_pos, box_quat, half
   )
-  torch.testing.assert_close(dist - 0.04, torch.zeros(1), atol=1e-6, rtol=0)
-  torch.testing.assert_close(normal, torch.tensor([[1.0, 0.0, 0.0]]))
+
+
+def test_pad_touching_face():
+  box = (
+    torch.zeros(2, 3),
+    torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 2),
+    torch.full((2, 3), 0.1),
+  )
+  # Thin side facing the box (yaw 0), then turned 90 deg (3 cm half width along x).
+  pads = torch.tensor([[0.12, 0.0, 0.0], [0.14, 0.0, 0.0]])
+  dist, normal = _pad_distance(pads, torch.tensor([0.0, math.pi / 2]), *box)
+  torch.testing.assert_close(dist[:, 0], torch.tensor([0.01, 0.01]), atol=1e-6, rtol=0)
+  torch.testing.assert_close(normal[:, 0], torch.tensor([[1.0, 0.0, 0.0]] * 2))
+
+
+def test_pad_box_distance_matches_mujoco():
+  gen = torch.Generator().manual_seed(2)
+  n = 3000
+  _, pos, quat, half = _random_boxes(n, gen)
+  direction = torch.randn(n, 3, generator=gen, dtype=torch.float64)
+  direction /= direction.norm(dim=-1, keepdim=True)
+  pad_pos = pos + direction * (half.norm(dim=-1, keepdim=True) * 0.9 + 0.05)
+  pad_yaw = math.pi * (2 * torch.rand(n, generator=gen, dtype=torch.float64) - 1)
+  dist, _ = _pad_distance(pad_pos, pad_yaw, pos, quat, half)
+  model = mujoco.MjModel.from_xml_string(_PAD_XML)
+  data = mujoco.MjData(model)
+  fromto = np.zeros(6)
+  dist_mj = np.zeros(n)
+  for i in range(n):
+    model.geom_size[0] = half[i].numpy()
+    data.mocap_pos[0], data.mocap_quat[0] = pos[i].numpy(), quat[i].numpy()
+    data.mocap_pos[1], data.mocap_quat[1] = (
+      pad_pos[i].numpy(),
+      yaw_quat(pad_yaw[i]).numpy(),
+    )
+    mujoco.mj_kinematics(model, data)
+    dist_mj[i] = mujoco.mj_geomDistance(model, data, 0, 1, 10.0, fromto)
+  err = dist[:, 0].numpy() - dist_mj
+  near = (dist_mj > 0) & (dist_mj < 0.05)
+  assert near.sum() > 300
+  # Point sampling can only overestimate a positive gap.
+  assert err[near].min() > -1e-6
+  assert np.quantile(err[near], 0.9) < 0.01
 
 
 def _bottom_clearance(box_pos: torch.Tensor, box_quat: torch.Tensor) -> torch.Tensor:
-  spheres = torch.tensor([[[-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5]]])
-  feats = toy_probes(spheres, 0.04, box_pos, box_quat, torch.full((1, 3), 0.1), _TABLE)
+  pads = torch.tensor([[[-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5]]])
+  feats = toy_probes(
+    pads,
+    torch.zeros(1, 2),
+    _PAD_HALF_T,
+    box_pos,
+    box_quat,
+    torch.full((1, 3), 0.1),
+    _TABLE,
+  )
   return feats[0, 16 : 16 + 14] * 0.25
 
 
@@ -110,7 +174,8 @@ def test_box_points_and_probe_shape():
   assert points.shape == (3, 14, 3)
   feats = toy_probes(
     torch.zeros(3, 2, 3),
-    0.04,
+    torch.zeros(3, 2),
+    _PAD_HALF_T,
     torch.zeros(3, 3),
     torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 3),
     torch.full((3, 3), 0.1),

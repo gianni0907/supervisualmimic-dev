@@ -1,5 +1,5 @@
 """Geometry of a free box that can take any orientation, and the probe features
-of the two-sphere toy (spheres and box against each other and the static scene).
+of the two-pad toy (pads and box against each other and the static scene).
 
 The static scene is the ground plane and one yaw-only table box in the format of
 ``terrain.boxes``. Every function is batched and differentiable.
@@ -79,32 +79,76 @@ def probe_features(
   return torch.cat([c, (normal * fade).flatten(1)], dim=-1)
 
 
+def _closest(
+  dist: torch.Tensor, normal: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Smallest ``dist`` (..., P) over the last axis and its ``normal`` (..., P, 3)."""
+  idx = dist.argmin(-1, keepdim=True)
+  picked = normal.gather(-2, idx.unsqueeze(-1).expand(*idx.shape, 3))
+  return dist.gather(-1, idx).squeeze(-1), picked.squeeze(-2)
+
+
+def yaw_quat(yaw: torch.Tensor) -> torch.Tensor:
+  """Quaternions (..., 4, wxyz) of rotations by ``yaw`` (...) about world z."""
+  zeros = torch.zeros_like(yaw)
+  return torch.stack([torch.cos(0.5 * yaw), zeros, zeros, torch.sin(0.5 * yaw)], -1)
+
+
+def pad_box_distance(
+  pad_pos: torch.Tensor,
+  pad_quat: torch.Tensor,
+  pad_half: torch.Tensor,
+  box_pos: torch.Tensor,
+  box_quat: torch.Tensor,
+  half_size: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Signed distance (B, K) between each pad (B, K, ...) and the box (B, ...), and the
+  box surface normal (B, K, 3) at the closest point, pointing away from the box."""
+  # ponytail: 14 points per box both ways; an edge crossing a face away from them is missed.
+  k = pad_pos.shape[1]
+  pad_pts = box_points(pad_pos, pad_quat, pad_half)
+  d_pad, n_pad = box_sdf(
+    pad_pts, box_pos[:, None, None], box_quat[:, None, None], half_size[:, None, None]
+  )
+  box_pts = box_points(box_pos, box_quat, half_size)[:, None].expand(-1, k, -1, -1)
+  d_box, n_box = box_sdf(
+    box_pts, pad_pos[:, :, None], pad_quat[:, :, None], pad_half[:, :, None]
+  )
+  return _closest(torch.cat([d_pad, d_box], -1), torch.cat([n_pad, -n_box], -2))
+
+
 def toy_probes(
-  sphere_pos: torch.Tensor,
-  sphere_radius: float,
+  pad_pos: torch.Tensor,
+  pad_yaw: torch.Tensor,
+  pad_half: torch.Tensor,
   box_pos: torch.Tensor,
   box_quat: torch.Tensor,
   half_size: torch.Tensor,
   table: torch.Tensor,
   reach: float = 0.25,
 ) -> torch.Tensor:
-  """Probe features (B, 72) of the toy: spheres vs box (8), spheres vs scene (8),
-  box corners and face centers vs scene (56). ``sphere_pos`` (B, 2, 3), box pose
-  (B, 3), (B, 4), ``half_size`` (B, 3), ``table`` (B, 10) or (10,). Normals stay
-  in the world frame."""
+  """Probe features (B, 72) of the toy: pads vs box (8), pads vs scene (8), box
+  corners and face centers vs scene (56). ``pad_pos`` (B, 2, 3), ``pad_yaw`` (B, 2),
+  ``pad_half`` (3,),
+  box pose (B, 3), (B, 4), ``half_size`` (B, 3), ``table`` (B, 10) or (10,).
+  Normals stay in the world frame."""
   # ponytail: world frame = fixed workspace frame; rotate normals here for the T3 frame.
-  num = sphere_pos.shape[0]
+  num = pad_pos.shape[0]
   table = table.expand(num, -1)
-  d_sb, n_sb = box_sdf(
-    sphere_pos, box_pos[:, None], box_quat[:, None], half_size[:, None]
+  pad_quat = yaw_quat(pad_yaw)
+  pad_half_t = pad_half.expand(num, 2, 3)
+  d_pb, n_pb = pad_box_distance(
+    pad_pos, pad_quat, pad_half_t, box_pos, box_quat, half_size
   )
-  d_ss, n_ss = signed_distance(sphere_pos, table[:, None].expand(-1, 2, -1))
+  pad_pts = box_points(pad_pos, pad_quat, pad_half_t).flatten(1, 2)
+  d_ps, n_ps = signed_distance(pad_pts, table[:, None].expand(-1, 28, -1))
+  d_ps, n_ps = _closest(d_ps.unflatten(1, (2, 14)), n_ps.unflatten(1, (2, 14)))
   corners = box_points(box_pos, box_quat, half_size)
   d_bs, n_bs = signed_distance(corners, table[:, None].expand(-1, 14, -1))
   return torch.cat(
     [
-      probe_features(d_sb - sphere_radius, n_sb, reach),
-      probe_features(d_ss - sphere_radius, n_ss, reach),
+      probe_features(d_pb, n_pb, reach),
+      probe_features(d_ps, n_ps, reach),
       probe_features(d_bs, n_bs, reach),
     ],
     dim=-1,

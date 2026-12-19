@@ -17,7 +17,14 @@ import torch
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.utils.lab_api.math import matrix_from_quat
 
-from supervisualmimic.toy.env_cfg import MAX_STEP, SPHERE_RADIUS, toy_env_cfg
+from supervisualmimic.toy.env_cfg import (
+  MAX_STEP,
+  MAX_YAW_STEP,
+  PAD_HALF_SIZE,
+  PAD_REACH,
+  pad_pose,
+  toy_env_cfg,
+)
 from supervisualmimic.toy.representation import ToyBoxRepresentation
 from supervisualmimic.toy.train import ToyProbe
 
@@ -33,16 +40,16 @@ REGIMES = ("free", "pushed", "held", "resting", "falling", "other")
 
 
 def regime(contact: torch.Tensor, box_speed: torch.Tensor) -> torch.Tensor:
-  """Regime label per step from ``contact`` (..., 3): sphere 1-box, sphere 2-box,
-  box-scene. ``other``: one sphere holds the box in the air."""
+  """Regime label per step from ``contact`` (..., 3): pad 1-box, pad 2-box,
+  box-scene. ``other``: one pad holds the box in the air."""
   s1, s2, scene = contact.unbind(-1)
-  spheres = s1 | s2
+  pads = s1 | s2
   label = torch.full_like(box_speed, REGIMES.index("other"), dtype=torch.uint8)
-  label[~spheres & scene & (box_speed >= REST_SPEED)] = REGIMES.index("free")
-  label[~spheres & scene & (box_speed < REST_SPEED)] = REGIMES.index("resting")
-  label[spheres & scene] = REGIMES.index("pushed")
+  label[~pads & scene & (box_speed >= REST_SPEED)] = REGIMES.index("free")
+  label[~pads & scene & (box_speed < REST_SPEED)] = REGIMES.index("resting")
+  label[pads & scene] = REGIMES.index("pushed")
   label[s1 & s2 & ~scene] = REGIMES.index("held")
-  label[~spheres & ~scene] = REGIMES.index("falling")
+  label[~pads & ~scene] = REGIMES.index("falling")
   return label
 
 
@@ -53,8 +60,8 @@ def _smooth(t: torch.Tensor, start: float, length: float) -> torch.Tensor:
 
 
 class ScriptedInteractions:
-  """Per env, one script per episode: sphere targets from the box pose at the episode
-  start and the time since it, plus Gaussian noise."""
+  """Per env, one script per episode: pad targets from the box pose at the episode
+  start and the time since it, plus Gaussian noise. Pads face the squeeze axis."""
 
   def __init__(self, env: ManagerBasedRlEnv):
     self.env = env
@@ -62,7 +69,7 @@ class ScriptedInteractions:
     self.script = torch.zeros(n, dtype=torch.long, device=dev)
     self.c0 = torch.zeros(n, 3, device=dev)
     self.u = torch.zeros(n, 3, device=dev)
-    """Unit horizontal axis across which the spheres squeeze (push: the face normal)."""
+    """Unit horizontal axis across which the pads squeeze (push: the face normal)."""
     self.w = torch.zeros(n, device=dev)
     """Half width of the box along ``u``."""
     self.half_z = torch.zeros(n, device=dev)
@@ -92,7 +99,7 @@ class ScriptedInteractions:
 
   def __call__(self, xi: torch.Tensor) -> torch.Tensor:
     env = self.env
-    pos = env.scene["robot"].data.joint_pos.view(-1, 2, 3)
+    pos, yaw = pad_pose(env.scene["robot"].data.joint_pos)
     new = env.episode_length_buf == 0
     self.s0[new] = pos[new]
     self._new_episodes(new, xi)
@@ -105,7 +112,7 @@ class ScriptedInteractions:
     c0, u, w = self.c0[:, None], self.u[:, None], self.w[:, None, None]
     side = torch.tensor([1.0, -1.0], device=u.device)[None, :, None]
     up = torch.tensor([0.0, 0.0, 1.0], device=u.device)
-    r = SPHERE_RADIUS
+    r, clear = PAD_HALF_SIZE[0], PAD_REACH
     script = self.script[:, None, None]
 
     # Approach over the box: rise, move across, lower to the open grasp, squeeze 1-3 cm.
@@ -113,7 +120,7 @@ class ScriptedInteractions:
     open_ = c0 + side * (w + r + 0.05) * u
     closed = c0 + side * (w + r - depth) * u
     high = torch.maximum(
-      self.s0[..., 2:3], (c0[..., 2] + self.half_z[:, None] + r + 0.08)[..., None]
+      self.s0[..., 2:3], (c0[..., 2] + self.half_z[:, None] + clear + 0.08)[..., None]
     )
     x = self.s0.clone()
     x = _lerp(x, torch.cat([self.s0[..., :2], high], -1), _smooth(t, 0.0, 0.5))
@@ -139,7 +146,7 @@ class ScriptedInteractions:
     release = (t > open_at).float() * side * (depth + 0.1) * u
     grasp = x + move + release
 
-    # Push: sphere 1 over the box to 10 cm outside a face, then 5-15 cm through it.
+    # Push: pad 1 over the box to 10 cm outside a face, then 5-15 cm through it.
     face = c0[:, 0] + (w[:, 0] + r + 0.1) * u[:, 0]
     through = c0[:, 0] + (w[:, 0] + r - 0.05 - 0.1 * p[:, 0, 0:1]) * u[:, 0]
     y = self.s0[:, 0]
@@ -151,31 +158,46 @@ class ScriptedInteractions:
 
     targets = torch.where(script == 0, push, grasp)
     targets = targets + TARGET_NOISE * torch.randn_like(targets)
-    return ((targets - pos) / MAX_STEP).clamp(-1.0, 1.0).reshape(-1, 6)
+    target_yaw = torch.atan2(self.u[:, 1], self.u[:, 0])[:, None].expand(-1, 2)
+    return _pad_action(targets, target_yaw, pos, yaw)
 
 
 def _lerp(a: torch.Tensor, b: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
   return a + s * (b - a)
 
 
+def _pad_action(
+  target_pos: torch.Tensor,
+  target_yaw: torch.Tensor,
+  pos: torch.Tensor,
+  yaw: torch.Tensor,
+) -> torch.Tensor:
+  """Actions (N, 8) toward pad targets; yaw turns the short way modulo pi (symmetric pad)."""
+  turn = torch.remainder(target_yaw - yaw + math.pi / 2, math.pi) - math.pi / 2
+  move = (target_pos - pos) / MAX_STEP
+  return torch.cat([move, (turn / MAX_YAW_STEP)[..., None]], -1).clamp(-1, 1).flatten(1)
+
+
 class RandomTargets:
-  """Smooth random sphere targets: Ornstein-Uhlenbeck around the box area."""
+  """Smooth random pad targets: Ornstein-Uhlenbeck around the box area, and in yaw."""
 
   def __init__(self, env: ManagerBasedRlEnv, theta: float = 1.0, sigma: float = 0.3):
     self.env, self.theta, self.sigma = env, theta, sigma
     self.mean = torch.tensor([-0.1, 0.0, 0.2], device=env.device)
-    self.targets = env.scene["robot"].data.joint_pos.view(-1, 2, 3).clone()
+    pos, yaw = pad_pose(env.scene["robot"].data.joint_pos)
+    self.targets, self.yaw_targets = pos.clone(), yaw.clone()
 
   def __call__(self, xi: torch.Tensor) -> torch.Tensor:
     env = self.env
-    pos = env.scene["robot"].data.joint_pos.view(-1, 2, 3)
+    pos, yaw = pad_pose(env.scene["robot"].data.joint_pos)
     new = env.episode_length_buf == 0
-    self.targets[new] = pos[new]
+    self.targets[new], self.yaw_targets[new] = pos[new], yaw[new]
     dt = env.step_dt
     noise = torch.randn_like(self.targets) * self.sigma * math.sqrt(dt)
     self.targets += self.theta * (self.mean - self.targets) * dt + noise
-    self.targets[..., 2].clamp_(SPHERE_RADIUS, 0.8)
-    return ((self.targets - pos) / MAX_STEP).clamp(-1.0, 1.0).reshape(-1, 6)
+    self.targets[..., 2].clamp_(PAD_HALF_SIZE[2], 0.8)
+    self.yaw_targets += 3.0 * self.sigma * math.sqrt(dt) * torch.randn_like(yaw)
+    return _pad_action(self.targets, self.yaw_targets, pos, yaw)
 
 
 def collect(
@@ -205,12 +227,12 @@ def collect(
       state, xi = obs["full_state"], obs["sim_context"]
       rep_state = rep.represent(state)
       feats = probe(rep.extract_aux_state(state), rep.joint_pos(rep_state), xi)
-      sphere_box = 0.25 * feats[:, 0:2]
+      pad_box = 0.25 * feats[:, 0:2]
       box_scene = 0.25 * feats[:, 16:30].min(-1).values
       contact = torch.cat(
-        [sphere_box < CONTACT_MARGIN, (box_scene < CONTACT_MARGIN)[:, None]], -1
+        [pad_box < CONTACT_MARGIN, (box_scene < CONTACT_MARGIN)[:, None]], -1
       )
-      speed = state[:, 13:16].norm(dim=-1)
+      speed = state[:, 15:18].norm(dim=-1)
       action = policy(xi)
       prev_action = env.action_manager.action.clone()
       script = (
