@@ -139,13 +139,15 @@ def reset_toy(
   env: ManagerBasedRlEnv,
   env_ids: torch.Tensor | None,
   p_squeezed: float = 0.5,
-  lift_range: tuple[float, float] = (0.01, 0.05),
+  lift_range: tuple[float, float] = (0.01, 0.4),
+  p_pressed: float = 0.5,
+  press_range: tuple[float, float] = (0.005, 0.015),
 ) -> None:
   """R-mixed reset: R-squeezed with probability p_squeezed, else R-floor.
 
   R-floor: box flat on the floor, random yaw; spheres >= 10 cm from the box, on its -x side.
-  R-squeezed: box lifted by lift_range, spheres touching the faces across its shorter
-  horizontal axis.
+  R-squeezed: box lifted by lift_range, spheres on the faces across its shorter
+  horizontal axis: pressed in by press_range with probability p_pressed, else touching.
   """
   env_ids = (
     torch.arange(env.num_envs, device=env.device) if env_ids is None else env_ids
@@ -168,7 +170,8 @@ def reset_toy(
 
   use_x = half[:, 0] <= half[:, 1]
   ang = yaw + torch.where(use_x, 0.0, math.pi / 2)
-  reach = torch.where(use_x, half[:, 0], half[:, 1]) + SPHERE_RADIUS
+  press = torch.where(torch.rand(n, device=dev) < p_pressed, uniform(*press_range), 0.0)
+  reach = torch.where(use_x, half[:, 0], half[:, 1]) + SPHERE_RADIUS - press
   side = torch.stack([torch.cos(ang), torch.sin(ang), zeros], -1) * reach[:, None]
   center = torch.cat([xy, z[:, None]], -1)
   pos_squeezed = torch.stack([center + side, center - side], 1)
