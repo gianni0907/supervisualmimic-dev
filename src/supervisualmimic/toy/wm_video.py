@@ -1,4 +1,4 @@
-"""Videos of env 0: simulator and world-model prediction side by side, plus success stats."""
+"""Videos of env 0 with the world model's prediction drawn as see-through ghosts."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +14,11 @@ from tensordict import TensorDict
 from supervisualmimic.models import Dynamics
 from supervisualmimic.toy.env_cfg import toy_env_cfg
 from supervisualmimic.toy.representation import ToyBoxRepresentation
+
+GHOST_BOX_RGBA = (0.1, 0.9, 0.3, 0.2)
+GHOST_SPHERE_RGBA = (1.0, 0.9, 0.1, 0.45)
+SPHERE_RADIUS = 0.04
+GHOST_MARGIN = 0.003
 
 
 class WorldModelGhost:
@@ -61,22 +66,51 @@ class WorldModelGhost:
     return 100.0 * self.err_sum / max(self.err_count, 1)
 
 
-def render_side_by_side(
-  env: ManagerBasedRlEnv, predicted: torch.Tensor | None
+def _add_geom(scene, geom_type, size, pos, mat, rgba) -> None:
+  if scene.ngeom >= scene.maxgeom:
+    return
+  g = scene.geoms[scene.ngeom]
+  mujoco.mjv_initGeom(
+    g,
+    geom_type,
+    np.asarray(size, dtype=np.float64),
+    np.asarray(pos, dtype=np.float64),
+    np.asarray(mat, dtype=np.float64),
+    np.asarray(rgba, dtype=np.float32),
+  )
+  g.category = mujoco.mjtCatBit.mjCAT_DECOR
+  scene.ngeom += 1
+
+
+def render_with_ghost(
+  env: ManagerBasedRlEnv, ghost: torch.Tensor | None, half_size: torch.Tensor
 ) -> np.ndarray:
-  """Env 0 rendered twice side by side: sim (left), world-model prediction (right)."""
-  # ponytail: drives mjlab's offscreen renderer internals (_data, _cam, _opt).
-  r = env._offline_renderer
-  r.update(env.sim.data)
-  sim = r.render()
-  if predicted is None:
-    return np.concatenate([sim, sim // 3], 1)
-  s = predicted.detach().double().cpu().numpy()
-  r._data.qpos[:] = np.concatenate([s[7:13], s[0:3], s[3:7]])
-  r._data.qvel[:] = 0.0
-  mujoco.mj_forward(r._model, r._data)
-  r.renderer.update_scene(r._data, camera=r._cam, scene_option=r._opt)
-  return np.concatenate([sim, r.render()], 1)
+  """Render env 0 with the ghost full state (box pose, sphere positions) overlaid."""
+  renderer = env._offline_renderer
+  renderer.update(env.sim.data)
+  if ghost is not None:
+    s = ghost.detach().float().cpu().numpy()
+    mat = np.zeros(9)
+    mujoco.mju_quat2Mat(mat, s[3:7].astype(np.float64))
+    scene = renderer.renderer.scene
+    _add_geom(
+      scene,
+      mujoco.mjtGeom.mjGEOM_BOX,
+      half_size.cpu().numpy() + GHOST_MARGIN,
+      s[:3],
+      mat,
+      GHOST_BOX_RGBA,
+    )
+    for p in (s[7:10], s[10:13]):
+      _add_geom(
+        scene,
+        mujoco.mjtGeom.mjGEOM_SPHERE,
+        (SPHERE_RADIUS + GHOST_MARGIN, 0, 0),
+        p,
+        np.eye(3).ravel(),
+        GHOST_SPHERE_RGBA,
+      )
+  return renderer.render()
 
 
 @dataclass
@@ -84,10 +118,8 @@ class WmVideoCfg:
   run: Path
   """Training log dir with config.json, actor.pt and world_model.pt."""
   out: Path = Path("wm_video.mp4")
-  steps: int = 400
-  num_envs: int = 256
-  """Envs simulated for the success stats; env 0 is rendered."""
-  episode_length_s: float = 4.0
+  steps: int = 500
+  num_envs: int = 16
   horizon: int = 32
   """Steps between restarts of the world model from the sim state."""
   p_squeezed: float = 0.5
@@ -109,7 +141,7 @@ def main(cfg: WmVideoCfg) -> None:
 
   train_cfg = json.loads((cfg.run / "config.json").read_text())
   dev = cfg.device
-  env_cfg = toy_env_cfg(cfg.num_envs, cfg.p_squeezed, cfg.episode_length_s)
+  env_cfg = toy_env_cfg(cfg.num_envs, cfg.p_squeezed)
   env_cfg.seed = cfg.seed
   env = ManagerBasedRlEnv(env_cfg, device=dev, render_mode="rgb_array")
   rep = ToyBoxRepresentation(dev).to(dev)
@@ -139,40 +171,28 @@ def main(cfg: WmVideoCfg) -> None:
   obs, _ = env.reset()
   goal = _sample_goal(cfg.num_envs, dev)
   frames = []
-  ends, successes = 0, 0
   with torch.inference_mode():
     for _ in range(cfg.steps):
       state, xi = obs["full_state"], obs["sim_context"]
-      rs = rep.represent(state)
-      lift = rs[:, 0] - (rs[:, 1:4].abs() * 0.5 * xi[:, :3]).sum(-1)
-      actor_obs = torch.cat([rs, goal], -1)
+      actor_obs = torch.cat([rep.represent(state), goal], -1)
       action = actor(TensorDict({"actor": actor_obs}, batch_size=[cfg.num_envs]))
       predicted = ghost.step(state[:1], action[:1], xi[:1])
       obs, _, terminated, truncated, _ = env.step(action)
-      dones = terminated | truncated
-      ok = (lift - goal[:, 0]).abs() < 0.02
-      ends += int(dones.sum())
-      successes += int((ok & dones).sum())
-      done = bool(dones[0])
-      if done:
-        print(
-          f"env 0 episode end: target {100 * goal[0, 0]:.1f} cm, "
-          f"lift {100 * lift[0]:.1f} cm, {'success' if ok[0] else 'fail'}"
-        )
+      done = bool((terminated | truncated)[0])
       if done:
         ghost.k = 0
       else:
         ghost.record_error(predicted, obs["full_state"][:1])
-      frames.append(render_side_by_side(env, None if done else predicted))
-      goal = torch.where(dones[:, None], _sample_goal(cfg.num_envs, dev), goal)
+      frames.append(
+        render_with_ghost(env, None if done else predicted, 0.5 * xi[0, :3])
+      )
+      goal = torch.where(
+        (terminated | truncated)[:, None], _sample_goal(cfg.num_envs, dev), goal
+      )
   imageio.mimsave(cfg.out, frames, fps=round(1.0 / env.step_dt))
   print(
-    f"[INFO] {cfg.out} (left sim, right world model): mean world-model box error "
-    f"{ghost.mean_box_error_cm:.2f} cm (restart every {cfg.horizon} steps)"
-  )
-  print(
-    f"[INFO] success within 2 cm at episode end: {successes}/{ends} "
-    f"= {successes / max(ends, 1):.2f} over {cfg.num_envs} envs"
+    f"[INFO] {cfg.out}: mean world-model box error {ghost.mean_box_error_cm:.2f} cm "
+    f"(restart every {cfg.horizon} steps)"
   )
   env.close()
 

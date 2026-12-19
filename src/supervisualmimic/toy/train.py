@@ -36,7 +36,7 @@ from supervisualmimic.runners.runner import Ratio
 from supervisualmimic.terrain.dynamic_box import toy_probes
 from supervisualmimic.toy.env_cfg import SPHERE_RADIUS, toy_env_cfg
 from supervisualmimic.toy.representation import ToyBoxRepresentation
-from supervisualmimic.toy.wm_video import WorldModelGhost, render_side_by_side
+from supervisualmimic.toy.wm_video import WorldModelGhost, render_with_ghost
 
 NUM_ACTIONS = 6
 XI_LOW = (0.1, 0.1, 0.1, 0.2, 0.4, 0.6)
@@ -353,7 +353,7 @@ def train(cfg: ToyTrainCfg) -> None:
           ghost.k, predicted = 0, None
         else:
           ghost.record_error(predicted, obs["full_state"][:1])
-        frames.append(render_side_by_side(env, predicted))
+        frames.append(render_with_ghost(env, predicted, 0.5 * xi[0, :3]))
       buffer.insert(
         TensorDict(
           {
