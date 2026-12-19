@@ -56,6 +56,7 @@ class ToyTrainCfg:
   """Whether the world model reads the probe features (False: the no-probe variant)."""
   p_squeezed: float = 0.5
   """Share of episodes that start with the box squeezed between the spheres."""
+  episode_length_s: float = 10.0
   buffer_size: int = 1000
   replay_ratio: int = 16
   dynamics_hidden_dims: tuple[int, ...] = (2048, 2048, 2048)
@@ -246,7 +247,7 @@ def _init_wandb(cfg: ToyTrainCfg, log_dir: Path) -> None:
 def train(cfg: ToyTrainCfg) -> None:
   device = cfg.device
   env = ManagerBasedRlEnv(
-    toy_env_cfg(cfg.num_envs, cfg.p_squeezed),
+    toy_env_cfg(cfg.num_envs, cfg.p_squeezed, cfg.episode_length_s),
     device=device,
     render_mode="rgb_array" if cfg.video_interval > 0 else None,
   )

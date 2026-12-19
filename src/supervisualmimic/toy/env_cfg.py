@@ -238,7 +238,9 @@ def box_out(env: ManagerBasedRlEnv) -> torch.Tensor:
 # Config.
 
 
-def toy_env_cfg(num_envs: int = 1, p_squeezed: float = 0.5) -> ManagerBasedRlEnvCfg:
+def toy_env_cfg(
+  num_envs: int = 1, p_squeezed: float = 0.5, episode_length_s: float = 10.0
+) -> ManagerBasedRlEnvCfg:
   actor_terms = {
     "sphere_pos": ObservationTermCfg(func=sphere_pos),
     "sphere_vel": ObservationTermCfg(func=sphere_vel),
@@ -332,5 +334,5 @@ def toy_env_cfg(num_envs: int = 1, p_squeezed: float = 0.5) -> ManagerBasedRlEnv
       ),
     ),
     decimation=4,
-    episode_length_s=10.0,
+    episode_length_s=episode_length_s,
   )
