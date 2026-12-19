@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+import imageio
 import torch
 import torch.nn as nn
 import tyro
@@ -62,6 +63,9 @@ class ToyTrainCfg:
   termination_softness: float = 0.05
   log_interval: int = 10
   save_interval: int = 1000
+  video_interval: int = 1000
+  """Iterations between videos of env 0 (0: no videos)."""
+  video_steps: int = 250
   wandb_project: str = "supervisualmimic-toy"
   run_name: str | None = None
   device: str = "cuda:0"
@@ -226,7 +230,11 @@ def _init_wandb(cfg: ToyTrainCfg, log_dir: Path) -> None:
 
 def train(cfg: ToyTrainCfg) -> None:
   device = cfg.device
-  env = ManagerBasedRlEnv(toy_env_cfg(cfg.num_envs, cfg.p_squeezed), device=device)
+  env = ManagerBasedRlEnv(
+    toy_env_cfg(cfg.num_envs, cfg.p_squeezed),
+    device=device,
+    render_mode="rgb_array" if cfg.video_interval > 0 else None,
+  )
   decimation = env.cfg.decimation
 
   rep = ToyBoxRepresentation(device).to(device)
@@ -295,7 +303,10 @@ def train(cfg: ToyTrainCfg) -> None:
   logs: dict[str, torch.Tensor] = {}
   start = time.time()
 
+  frames: list | None = None
   for it in range(cfg.max_iterations):
+    if cfg.video_interval > 0 and it % cfg.video_interval == 0 and frames is None:
+      frames = []
     with torch.inference_mode():
       state = obs["full_state"]
       xi = obs["sim_context"]
@@ -306,6 +317,8 @@ def train(cfg: ToyTrainCfg) -> None:
       action = learner.explore(mean).clamp(-1.0, 1.0)
       prev_action = env.action_manager.action.clone()
       obs, _, terminated, truncated, _ = env.step(action)
+      if frames is not None:
+        frames.append(env.render())
       dones = terminated | truncated
       buffer.insert(
         TensorDict(
@@ -344,6 +357,10 @@ def train(cfg: ToyTrainCfg) -> None:
         sums[k] = sums.get(k, 0.0) + float(v)
       goal = torch.where(dones[:, None], _sample_goal(cfg.num_envs, device), goal)
 
+    if frames is not None and len(frames) >= cfg.video_steps:
+      _log_video(frames, log_dir / f"video_{it:06d}.mp4", round(1.0 / env.step_dt), it)
+      frames = None
+
     wm_learner.update_normalization(state.clone(), action.clone())
     actor.update_normalization(actor_obs.clone())
 
@@ -378,6 +395,13 @@ def train(cfg: ToyTrainCfg) -> None:
 
   env.close()
   wandb.finish()
+
+
+def _log_video(frames: list, path: Path, fps: int, it: int) -> None:
+  """Write ``frames`` to ``path`` and log it to W&B as ``Video/sim``."""
+  imageio.mimsave(path, frames, fps=fps)
+  if wandb.run is not None:
+    wandb.log({"Video/sim": wandb.Video(str(path), format="mp4")}, step=it)
 
 
 def _as_terrain_ids(data):
