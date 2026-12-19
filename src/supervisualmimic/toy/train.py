@@ -147,14 +147,12 @@ def lift_reward_terms(
   sphere_box = 0.25 * probes[:, 0:2]
   contact = torch.sigmoid((0.005 - sphere_box) / 0.005)
   both = contact[:, 0] * contact[:, 1]
-  tilt_sq = 2.0 * (1.0 - g_b.abs().max(-1).values)
   error_sq = (lift - goal[:, 0]) ** 2
   terms = {
     "lift_wide": 1.0 * torch.exp(-error_sq / 0.25**2),
     "lift_narrow": 1.0 * torch.exp(-error_sq / 0.05**2),
     "approach": 0.5 * torch.exp(-(sphere_box.clamp(min=0.0) ** 2) / 0.2**2).mean(-1),
     "contact": 0.5 * both,
-    "tilt": 0.5 * torch.exp(-tilt_sq / 0.3**2),
     "action_rate": -0.01 * (action - last_action).pow(2).sum(-1),
   }
   return terms, lift
@@ -187,7 +185,7 @@ class ToyImagination:
     self.num_envs = batch_size
     self.num_actions = NUM_ACTIONS
     self.softness = softness
-    self.max_step_reward = representation.dt * 3.5
+    self.max_step_reward = representation.dt * 3.0
 
   def sample_initial_states(self) -> TensorDict:
     return self.replay_buffer.sample(1, self.num_envs).squeeze(1)
