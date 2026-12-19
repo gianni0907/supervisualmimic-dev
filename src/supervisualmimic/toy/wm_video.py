@@ -1,0 +1,201 @@
+"""Videos of env 0 with the world model's prediction drawn as see-through ghosts."""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import imageio
+import mujoco
+import numpy as np
+import torch
+import tyro
+from mjlab.envs import ManagerBasedRlEnv
+from tensordict import TensorDict
+
+from supervisualmimic.models import Dynamics
+from supervisualmimic.toy.env_cfg import toy_env_cfg
+from supervisualmimic.toy.representation import ToyBoxRepresentation
+
+GHOST_BOX_RGBA = (0.1, 0.9, 0.3, 0.2)
+GHOST_SPHERE_RGBA = (1.0, 0.9, 0.1, 0.45)
+SPHERE_RADIUS = 0.04
+GHOST_MARGIN = 0.003
+
+
+class WorldModelGhost:
+  """Open-loop world-model rollout of env 0, restarted from the sim every ``horizon`` steps."""
+
+  def __init__(
+    self,
+    dynamics: Dynamics,
+    rep: ToyBoxRepresentation,
+    probe,
+    use_probes: bool,
+    xi_low: torch.Tensor,
+    xi_high: torch.Tensor,
+    horizon: int = 32,
+  ) -> None:
+    self.dynamics, self.rep, self.probe = dynamics, rep, probe
+    self.use_probes, self.xi_low, self.xi_high = use_probes, xi_low, xi_high
+    self.horizon = horizon
+    self.reset()
+
+  def reset(self) -> None:
+    self.k = 0
+    self.err_sum, self.err_count = 0.0, 0
+
+  def step(
+    self, state: torch.Tensor, action: torch.Tensor, xi: torch.Tensor
+  ) -> torch.Tensor:
+    """Predicted full state (25,) after ``action`` from the sim ``state`` (1, 25)."""
+    if self.k % self.horizon == 0:
+      self.aux, self.rs = self.rep.extract_aux_state(state), self.rep.represent(state)
+    ctx = 2.0 * (xi - self.xi_low) / (self.xi_high - self.xi_low) - 1.0
+    feat = (
+      self.probe(self.aux, self.rep.joint_pos(self.rs), xi) if self.use_probes else None
+    )
+    self.aux, self.rs = self.dynamics(self.rs, action, self.aux, ctx, feat)
+    self.k += 1
+    return self.rep.reconstruct_full_state(self.aux, self.rs)[0]
+
+  def record_error(self, predicted: torch.Tensor, sim_next: torch.Tensor) -> None:
+    self.err_sum += float((predicted[:3] - sim_next[0, :3]).norm())
+    self.err_count += 1
+
+  @property
+  def mean_box_error_cm(self) -> float:
+    return 100.0 * self.err_sum / max(self.err_count, 1)
+
+
+def _add_geom(scene, geom_type, size, pos, mat, rgba) -> None:
+  if scene.ngeom >= scene.maxgeom:
+    return
+  g = scene.geoms[scene.ngeom]
+  mujoco.mjv_initGeom(
+    g,
+    geom_type,
+    np.asarray(size, dtype=np.float64),
+    np.asarray(pos, dtype=np.float64),
+    np.asarray(mat, dtype=np.float64),
+    np.asarray(rgba, dtype=np.float32),
+  )
+  g.category = mujoco.mjtCatBit.mjCAT_DECOR
+  scene.ngeom += 1
+
+
+def render_with_ghost(
+  env: ManagerBasedRlEnv, ghost: torch.Tensor | None, half_size: torch.Tensor
+) -> np.ndarray:
+  """Render env 0 with the ghost full state (box pose, sphere positions) overlaid."""
+  renderer = env._offline_renderer
+  renderer.update(env.sim.data)
+  if ghost is not None:
+    s = ghost.detach().float().cpu().numpy()
+    mat = np.zeros(9)
+    mujoco.mju_quat2Mat(mat, s[3:7].astype(np.float64))
+    scene = renderer.renderer.scene
+    _add_geom(
+      scene,
+      mujoco.mjtGeom.mjGEOM_BOX,
+      half_size.cpu().numpy() + GHOST_MARGIN,
+      s[:3],
+      mat,
+      GHOST_BOX_RGBA,
+    )
+    for p in (s[7:10], s[10:13]):
+      _add_geom(
+        scene,
+        mujoco.mjtGeom.mjGEOM_SPHERE,
+        (SPHERE_RADIUS + GHOST_MARGIN, 0, 0),
+        p,
+        np.eye(3).ravel(),
+        GHOST_SPHERE_RGBA,
+      )
+  return renderer.render()
+
+
+@dataclass
+class WmVideoCfg:
+  run: Path
+  """Training log dir with config.json, actor.pt and world_model.pt."""
+  out: Path = Path("wm_video.mp4")
+  steps: int = 500
+  num_envs: int = 16
+  horizon: int = 32
+  """Steps between restarts of the world model from the sim state."""
+  p_squeezed: float = 0.5
+  seed: int = 0
+  device: str = "cuda:0"
+
+
+def main(cfg: WmVideoCfg) -> None:
+  import json
+
+  from supervisualmimic.toy.train import (
+    NUM_ACTIONS,
+    XI_HIGH,
+    XI_LOW,
+    Actor,
+    ToyProbe,
+    _sample_goal,
+  )
+
+  train_cfg = json.loads((cfg.run / "config.json").read_text())
+  dev = cfg.device
+  env_cfg = toy_env_cfg(cfg.num_envs, cfg.p_squeezed)
+  env_cfg.seed = cfg.seed
+  env = ManagerBasedRlEnv(env_cfg, device=dev, render_mode="rgb_array")
+  rep = ToyBoxRepresentation(dev).to(dev)
+  rep.dt = env.step_dt
+  rep.substep_coeff = (env.cfg.decimation + 1) / (2 * env.cfg.decimation)
+  probe = ToyProbe(dev)
+  dynamics = Dynamics(
+    rep,
+    NUM_ACTIONS,
+    len(XI_LOW),
+    torch.ones(NUM_ACTIONS, device=dev),
+    torch.zeros(NUM_ACTIONS, device=dev),
+    hidden_dims=tuple(train_cfg["dynamics_hidden_dims"]),
+    terrain_dim=probe.dim if train_cfg["probes"] else 0,
+  ).to(dev)
+  dynamics.load_state_dict(
+    torch.load(cfg.run / "world_model.pt", map_location=dev)["dynamics"]
+  )
+  actor = Actor(rep.rep_state_dim + 1, tuple(train_cfg["actor_hidden_dims"])).to(dev)
+  actor.load_state_dict(torch.load(cfg.run / "actor.pt", map_location=dev))
+  xi_low = torch.tensor(XI_LOW, device=dev)
+  xi_high = torch.tensor(XI_HIGH, device=dev)
+  ghost = WorldModelGhost(
+    dynamics, rep, probe, train_cfg["probes"], xi_low, xi_high, cfg.horizon
+  )
+
+  obs, _ = env.reset()
+  goal = _sample_goal(cfg.num_envs, dev)
+  frames = []
+  with torch.inference_mode():
+    for _ in range(cfg.steps):
+      state, xi = obs["full_state"], obs["sim_context"]
+      actor_obs = torch.cat([rep.represent(state), goal], -1)
+      action = actor(TensorDict({"actor": actor_obs}, batch_size=[cfg.num_envs]))
+      predicted = ghost.step(state[:1], action[:1], xi[:1])
+      obs, _, terminated, truncated, _ = env.step(action)
+      done = bool((terminated | truncated)[0])
+      if done:
+        ghost.k = 0
+      else:
+        ghost.record_error(predicted, obs["full_state"][:1])
+      frames.append(
+        render_with_ghost(env, None if done else predicted, 0.5 * xi[0, :3])
+      )
+      goal = torch.where(
+        (terminated | truncated)[:, None], _sample_goal(cfg.num_envs, dev), goal
+      )
+  imageio.mimsave(cfg.out, frames, fps=round(1.0 / env.step_dt))
+  print(
+    f"[INFO] {cfg.out}: mean world-model box error {ghost.mean_box_error_cm:.2f} cm "
+    f"(restart every {cfg.horizon} steps)"
+  )
+  env.close()
+
+
+if __name__ == "__main__":
+  main(tyro.cli(WmVideoCfg))

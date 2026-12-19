@@ -36,6 +36,7 @@ from supervisualmimic.runners.runner import Ratio
 from supervisualmimic.terrain.dynamic_box import toy_probes
 from supervisualmimic.toy.env_cfg import SPHERE_RADIUS, toy_env_cfg
 from supervisualmimic.toy.representation import ToyBoxRepresentation
+from supervisualmimic.toy.wm_video import WorldModelGhost, render_with_ghost
 
 NUM_ACTIONS = 6
 XI_LOW = (0.1, 0.1, 0.1, 0.2, 0.4, 0.6)
@@ -297,6 +298,9 @@ def train(cfg: ToyTrainCfg) -> None:
     device
   )
   learner = ActorCriticPolicyLearner(actor, critic, imagination, cfg.policy, device)
+  ghost = WorldModelGhost(
+    dynamics, rep, probe, cfg.probes, xi_low, xi_high, cfg.policy.horizon
+  )
 
   log_dir = Path("logs", "toy", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
   log_dir.mkdir(parents=True, exist_ok=False)
@@ -329,6 +333,7 @@ def train(cfg: ToyTrainCfg) -> None:
   for it in range(cfg.max_iterations):
     if cfg.video_interval > 0 and it % cfg.video_interval == 0 and frames is None:
       frames = []
+      ghost.reset()
     with torch.inference_mode():
       state = obs["full_state"]
       xi = obs["sim_context"]
@@ -338,10 +343,16 @@ def train(cfg: ToyTrainCfg) -> None:
       mean = actor(TensorDict({"actor": actor_obs}, batch_size=[cfg.num_envs]))
       action = learner.explore(mean).clamp(-1.0, 1.0)
       prev_action = env.action_manager.action.clone()
-      obs, _, terminated, truncated, _ = env.step(action)
       if frames is not None:
-        frames.append(env.render())
+        predicted = ghost.step(state[:1], action[:1], xi[:1])
+      obs, _, terminated, truncated, _ = env.step(action)
       dones = terminated | truncated
+      if frames is not None:
+        if dones[0]:
+          ghost.k, predicted = 0, None
+        else:
+          ghost.record_error(predicted, obs["full_state"][:1])
+        frames.append(render_with_ghost(env, predicted, 0.5 * xi[0, :3]))
       buffer.insert(
         TensorDict(
           {
@@ -400,6 +411,8 @@ def train(cfg: ToyTrainCfg) -> None:
 
     if frames is not None and len(frames) >= cfg.video_steps:
       _log_video(frames, log_dir / f"video_{it:06d}.mp4", round(1.0 / env.step_dt), it)
+      if wandb.run is not None:
+        wandb.log({"WM/video_box_error_cm": ghost.mean_box_error_cm}, step=it)
       frames = None
 
     wm_learner.update_normalization(state.clone(), action.clone())
