@@ -75,7 +75,7 @@ def _robot_cfg() -> EntityCfg:
           effort_limit=60.0,
         ),
         BuiltinPositionActuatorCfg(
-          target_names_expr=(".*_yaw",), stiffness=20.0, damping=1.0, effort_limit=5.0
+          target_names_expr=(".*_yaw",), stiffness=50.0, damping=0.8, effort_limit=5.0
         ),
       )
     ),
