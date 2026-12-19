@@ -129,6 +129,19 @@ def lift_reward(
   last_action: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Squeeze-lift reward (doc §9.2) and the lift of the box's lowest point (m)."""
+  terms, lift = lift_reward_terms(rep_state, probes, goal, xi, action, last_action)
+  return sum(terms.values()), lift
+
+
+def lift_reward_terms(
+  rep_state: torch.Tensor,
+  probes: torch.Tensor,
+  goal: torch.Tensor,
+  xi: torch.Tensor,
+  action: torch.Tensor,
+  last_action: torch.Tensor,
+) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+  """Weighted terms of the squeeze-lift reward and the lift of the box's lowest point."""
   g_b = rep_state[:, 1:4]
   lift = rep_state[:, 0] - (g_b.abs() * 0.5 * xi[:, :3]).sum(-1)
   sphere_box = 0.25 * probes[:, 0:2]
@@ -136,15 +149,15 @@ def lift_reward(
   both = contact[:, 0] * contact[:, 1]
   tilt_sq = 2.0 * (1.0 - g_b.abs().max(-1).values)
   error_sq = (lift - goal[:, 0]) ** 2
-  reward = (
-    1.0 * torch.exp(-error_sq / 0.25**2)
-    + 1.0 * torch.exp(-error_sq / 0.05**2)
-    + 0.5 * torch.exp(-(sphere_box.clamp(min=0.0) ** 2) / 0.2**2).mean(-1)
-    + 0.5 * both
-    + 0.5 * torch.exp(-tilt_sq / 0.3**2)
-    - 0.01 * (action - last_action).pow(2).sum(-1)
-  )
-  return reward, lift
+  terms = {
+    "lift_wide": 1.0 * torch.exp(-error_sq / 0.25**2),
+    "lift_narrow": 1.0 * torch.exp(-error_sq / 0.05**2),
+    "approach": 0.5 * torch.exp(-(sphere_box.clamp(min=0.0) ** 2) / 0.2**2).mean(-1),
+    "contact": 0.5 * both,
+    "tilt": 0.5 * torch.exp(-tilt_sq / 0.3**2),
+    "action_rate": -0.01 * (action - last_action).pow(2).sum(-1),
+  }
+  return terms, lift
 
 
 def box_out(aux: torch.Tensor, softness: float) -> torch.Tensor:
@@ -301,6 +314,14 @@ def train(cfg: ToyTrainCfg) -> None:
     * cfg.replay_ratio
   )
   obs, _ = env.reset()
+  # Spread the first episode ends so episodes do not end in lockstep.
+  env.episode_length_buf = torch.randint_like(
+    env.episode_length_buf, env.max_episode_length
+  )
+  ep_return = torch.zeros(cfg.num_envs, device=device)
+  ep_length = torch.zeros(cfg.num_envs, device=device)
+  last_ok = torch.zeros(cfg.num_envs, device=device)
+  episodes = dict.fromkeys(("return", "length", "success", "count"), 0.0)
   goal = _sample_goal(cfg.num_envs, device)
   sums: dict[str, float] = {}
   logs: dict[str, torch.Tensor] = {}
@@ -341,7 +362,7 @@ def train(cfg: ToyTrainCfg) -> None:
       next_state = obs["full_state"]
       next_rep = rep.represent(next_state)
       aux = rep.extract_aux_state(next_state)
-      reward, lift = lift_reward(
+      terms, lift = lift_reward_terms(
         next_rep,
         probe(aux, rep.joint_pos(next_rep), xi),
         goal,
@@ -349,6 +370,7 @@ def train(cfg: ToyTrainCfg) -> None:
         action,
         prev_action,
       )
+      reward = sum(terms.values())
       alive = (~dones).float()
       num_alive = alive.sum().clamp(min=1.0)
       step_stats = {
@@ -360,8 +382,22 @@ def train(cfg: ToyTrainCfg) -> None:
         / num_alive,
         "Sim/box_out": (terminated & ~truncated).float().mean(),
       }
+      step_stats |= {
+        f"Reward/{k}": (v * alive).sum() / num_alive for k, v in terms.items()
+      }
       for k, v in step_stats.items():
         sums[k] = sums.get(k, 0.0) + float(v)
+      # Episode return of the simulator reward; success = within 2 cm at the end.
+      ep_return += reward * env.step_dt * alive
+      ep_length += 1.0
+      ended = dones.float()
+      episodes["return"] += float((ep_return * ended).sum())
+      episodes["length"] += float((ep_length * ended).sum())
+      episodes["success"] += float((last_ok * ended).sum())
+      episodes["count"] += float(ended.sum())
+      last_ok = ((lift - goal[:, 0]).abs() < 0.02).float()
+      ep_return *= 1.0 - ended
+      ep_length *= 1.0 - ended
       goal = torch.where(dones[:, None], _sample_goal(cfg.num_envs, device), goal)
 
     if frames is not None and len(frames) >= cfg.video_steps:
@@ -385,6 +421,10 @@ def train(cfg: ToyTrainCfg) -> None:
       elapsed = time.time() - start
       row = {k: v / cfg.log_interval for k, v in sums.items()}
       row |= {k: float(v) for k, v in logs.items()}
+      if episodes["count"] > 0:
+        row["Episode/return"] = episodes["return"] / episodes["count"]
+        row["Episode/length_s"] = episodes["length"] / episodes["count"] * env.step_dt
+        row["Episode/success"] = episodes["success"] / episodes["count"]
       row["Perf/steps_per_s"] = cfg.log_interval * cfg.num_envs / elapsed
       wandb.log(row, step=it)
       print(
@@ -392,9 +432,12 @@ def train(cfg: ToyTrainCfg) -> None:
         f"success {row['Sim/success']:.2f}  lift err {row['Sim/lift_error_cm']:.1f} cm  "
         f"wm loss {row.get('Loss/state', float('nan')):.3f}  "
         f"imagined reward {row.get('Policy/reward', float('nan')):.3f}  "
+        f"episode return {row.get('Episode/return', float('nan')):.2f}  "
         f"{row['Perf/steps_per_s']:.0f} steps/s"
       )
       sums.clear()
+      if episodes["count"] > 0:
+        episodes = dict.fromkeys(episodes, 0.0)
       start = time.time()
     if it % cfg.save_interval == 0 or it == cfg.max_iterations - 1:
       torch.save({"dynamics": dynamics.state_dict()}, log_dir / "world_model.pt")
