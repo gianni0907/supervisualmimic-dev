@@ -135,8 +135,11 @@ def lift_reward(
   contact = torch.sigmoid((0.005 - sphere_box) / 0.005)
   both = contact[:, 0] * contact[:, 1]
   tilt_sq = 2.0 * (1.0 - g_b.abs().max(-1).values)
+  error_sq = (lift - goal[:, 0]) ** 2
   reward = (
-    2.0 * torch.exp(-((lift - goal[:, 0]) ** 2) / 0.05**2)
+    1.0 * torch.exp(-error_sq / 0.25**2)
+    + 1.0 * torch.exp(-error_sq / 0.05**2)
+    + 0.5 * torch.exp(-(sphere_box.clamp(min=0.0) ** 2) / 0.2**2).mean(-1)
     + 0.5 * both
     + 0.5 * torch.exp(-tilt_sq / 0.3**2)
     - 0.01 * (action - last_action).pow(2).sum(-1)
@@ -171,7 +174,7 @@ class ToyImagination:
     self.num_envs = batch_size
     self.num_actions = NUM_ACTIONS
     self.softness = softness
-    self.max_step_reward = representation.dt * 3.0
+    self.max_step_reward = representation.dt * 3.5
 
   def sample_initial_states(self) -> TensorDict:
     return self.replay_buffer.sample(1, self.num_envs).squeeze(1)
@@ -346,11 +349,15 @@ def train(cfg: ToyTrainCfg) -> None:
         action,
         prev_action,
       )
-      alive = ~dones
+      alive = (~dones).float()
+      num_alive = alive.sum().clamp(min=1.0)
       step_stats = {
-        "Sim/reward": reward[alive].mean(),
-        "Sim/lift_error_cm": 100.0 * (lift - goal[:, 0])[alive].abs().mean(),
-        "Sim/success": ((lift - goal[:, 0]).abs() < 0.02)[alive].float().mean(),
+        "Sim/reward": (reward * alive).sum() / num_alive,
+        "Sim/lift_error_cm": 100.0
+        * ((lift - goal[:, 0]).abs() * alive).sum()
+        / num_alive,
+        "Sim/success": (((lift - goal[:, 0]).abs() < 0.02).float() * alive).sum()
+        / num_alive,
         "Sim/box_out": (terminated & ~truncated).float().mean(),
       }
       for k, v in step_stats.items():
@@ -384,6 +391,7 @@ def train(cfg: ToyTrainCfg) -> None:
         f"it {it:6d}  sim reward {row['Sim/reward']:.3f}  "
         f"success {row['Sim/success']:.2f}  lift err {row['Sim/lift_error_cm']:.1f} cm  "
         f"wm loss {row.get('Loss/state', float('nan')):.3f}  "
+        f"imagined reward {row.get('Policy/reward', float('nan')):.3f}  "
         f"{row['Perf/steps_per_s']:.0f} steps/s"
       )
       sums.clear()

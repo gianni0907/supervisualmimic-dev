@@ -304,7 +304,7 @@ Reference (SVM, robot root): 0.21–0.50 cm at 8 steps, 2.6–4.5 cm at 32 steps
 ### 9.2 Rewards (computed from the imagined state; starting weights)
 - Soft contact: `c_k = sig((ε_c − d_k)/κ_c)` with ε_c = 0.005 m, κ_c = 0.005 m, from φ_sb distances.
 - **P1:** `2.0 · exp(−‖p_box,xy − p_goal‖²/0.1²) + 1.0 · exp(−Δyaw²/0.3²) + 0.5 · exp(−min_k d_k²/0.1²)` (approach shaping) `− 0.01 · ‖a_t − a_{t−1}‖²`.
-- **P2:** `2.0 · exp(−(z_box − z_goal)²/0.05²) + 0.5 · c_1 · c_2` (both spheres in contact) `+ 0.5 · exp(−tilt²/0.3²) − 0.01 · ‖Δa‖²`.
+- **P2:** `1.0 · exp(−Δz²/0.25²) + 1.0 · exp(−Δz²/0.05²)` (Δz: lift of the box's lowest point minus the goal; the wide term gives a gradient from the floor) `+ 0.5 · mean_k exp(−d_k²/0.2²)` (approach shaping) `+ 0.5 · c_1 · c_2` (both spheres in contact) `+ 0.5 · exp(−tilt²/0.3²) − 0.01 · ‖Δa‖²`.
 - **P3:**
   - position `2.0 · exp(−‖p_box − p_goal‖²/0.05²)`, orientation `1.0 · exp(−θ²/0.3²)`;
   - after the box is within 3 cm of the goal and touching the table: release bonus `1.0 · (1 − c_1)(1 − c_2) · exp(−‖v_box‖²/0.05²)`;
