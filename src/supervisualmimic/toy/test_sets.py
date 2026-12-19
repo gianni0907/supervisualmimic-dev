@@ -179,10 +179,17 @@ class RandomTargets:
 
 
 def collect(
-  kind: str, num_envs: int, steps: int, device: str, video: str | None = None
+  kind: str,
+  num_envs: int,
+  steps: int,
+  device: str,
+  video: str | None = None,
+  seed: int = 0,
 ) -> dict[str, torch.Tensor]:
+  cfg = toy_env_cfg(num_envs, p_squeezed=0.5)
+  cfg.seed = seed
   env = ManagerBasedRlEnv(
-    toy_env_cfg(num_envs, p_squeezed=0.5),
+    cfg,
     device=device,
     render_mode="rgb_array" if video else None,
   )
@@ -252,8 +259,11 @@ def main() -> None:
   parser.add_argument("--out-dir", default="logs/toy_test_sets")
   parser.add_argument("--device", default="cuda:0")
   parser.add_argument("--video", help="mp4 path for env 0")
+  parser.add_argument("--seed", type=int, default=0)
   args = parser.parse_args()
-  data = collect(args.kind, args.num_envs, args.steps, args.device, args.video)
+  data = collect(
+    args.kind, args.num_envs, args.steps, args.device, args.video, args.seed
+  )
   shares = report(data)
   print("regime shares (steps):", {k: f"{v:.1%}" for k, v in shares.items()})
   if args.kind == "scripted":
