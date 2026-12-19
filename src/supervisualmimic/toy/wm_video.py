@@ -132,13 +132,16 @@ def main(cfg: WmVideoCfg) -> None:
   import json
 
   from supervisualmimic.toy.train import (
-    NUM_ACTIONS,
     XI_HIGH,
     XI_LOW,
     Actor,
     ToyProbe,
+    ToyTrainCfg,
     _sample_goal,
+    build_dynamics,
   )
+
+  _SIMPLE_KEYS = ("probes", "impulse", "dynamics_hidden_dims")
 
   train_cfg = json.loads((cfg.run / "config.json").read_text())
   dev = cfg.device
@@ -149,15 +152,13 @@ def main(cfg: WmVideoCfg) -> None:
   rep.dt = env.step_dt
   rep.substep_coeff = (env.cfg.decimation + 1) / (2 * env.cfg.decimation)
   probe = ToyProbe(dev)
-  dynamics = Dynamics(
+  dynamics = build_dynamics(
+    ToyTrainCfg(**{k: v for k, v in train_cfg.items() if k in _SIMPLE_KEYS}),
     rep,
-    NUM_ACTIONS,
-    len(XI_LOW),
-    torch.ones(NUM_ACTIONS, device=dev),
-    torch.zeros(NUM_ACTIONS, device=dev),
-    hidden_dims=tuple(train_cfg["dynamics_hidden_dims"]),
-    terrain_dim=probe.dim if train_cfg["probes"] else 0,
-  ).to(dev)
+    probe,
+    torch.tensor(XI_LOW, device=dev),
+    torch.tensor(XI_HIGH, device=dev),
+  )
   dynamics.load_state_dict(
     torch.load(cfg.run / "world_model.pt", map_location=dev)["dynamics"]
   )

@@ -26,6 +26,7 @@ from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationT
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.scene import SceneCfg
+from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.viewer import ViewerConfig
 
@@ -280,6 +281,16 @@ def sim_context(env: ManagerBasedRlEnv) -> torch.Tensor:
   )
 
 
+def contact_labels(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Contact flags (pad 1-box, pad 2-box, box-scene) and the net force on the box from
+  each, world frame, averaged over the last policy step (3 + 9)."""
+  pads, scene = env.scene["pad_box"].data, env.scene["box_scene"].data
+  found = torch.cat([pads.found, scene.found], -1) > 0
+  # The pad sensor gives the force on the box; the scene sensor the force by the box.
+  force = torch.cat([pads.force_history, -scene.force_history], 1).mean(2)
+  return torch.cat([found.float(), force.flatten(1)], -1)
+
+
 def box_out(env: ManagerBasedRlEnv) -> torch.Tensor:
   pos = env.scene["box"].data.root_link_pos_w
   return (pos[:, :2].abs() > 1.0).any(-1) | (pos[:, 2] < -0.1)
@@ -350,11 +361,30 @@ def toy_env_cfg(
         ),
       },
       spec_fn=_add_world,
+      sensors=(
+        ContactSensorCfg(
+          name="pad_box",
+          primary=ContactMatch(mode="geom", pattern=("pad1", "pad2"), entity="robot"),
+          secondary=ContactMatch(mode="geom", pattern="box", entity="box"),
+          reduce="netforce",
+          history_length=4,
+        ),
+        ContactSensorCfg(
+          name="box_scene",
+          primary=ContactMatch(mode="geom", pattern="box", entity="box"),
+          secondary=ContactMatch(mode="body", pattern="world"),
+          reduce="netforce",
+          history_length=4,
+        ),
+      ),
     ),
     observations={
       "actor": ObservationGroupCfg(actor_terms, history_length=10),
       "full_state": ObservationGroupCfg(state_terms),
       "sim_context": ObservationGroupCfg({"xi": ObservationTermCfg(func=sim_context)}),
+      "contact": ObservationGroupCfg(
+        {"labels": ObservationTermCfg(func=contact_labels)}
+      ),
     },
     actions={
       "pads": PadDeltaActionCfg(

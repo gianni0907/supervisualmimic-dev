@@ -1,0 +1,247 @@
+"""World model with TGI-style contact forces for the two-pad toy (WM-b).
+
+Each contact k (pad 1-box, pad 2-box, and the box's 14 corners and face centers
+against the floor and table) gets a force on the box
+
+  p_k = sig((eps - d_k) / tau) * sig(l_k)                  gated contact probability
+  F_k = p_k * softplus(m_k) * F0 * (n_k + mu * tanh(|t_k|) * t_k / |t_k|)
+
+with d_k, n_k and the contact point x_k from the analytic geometry and l_k, m_k, t_k
+learned. The box velocity increments are gravity plus the forces through the exact
+rigid-body update (mass and inertia from the sim context), plus a learned residual;
+each pad gets the reaction -F_k on top of its learned increment.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+from mjlab.utils.lab_api.math import matrix_from_quat
+from tensordict import TensorDict
+
+from supervisualmimic.learners.learner_utils import _optimize_step
+from supervisualmimic.learners.wm_learner import WorldModelLearner
+from supervisualmimic.models import Dynamics, build_mlp
+from supervisualmimic.terrain.boxes import signed_distance
+from supervisualmimic.terrain.dynamic_box import box_points, pad_box_distance, yaw_quat
+from supervisualmimic.toy.env_cfg import PAD_HALF_SIZE, pad_pose
+
+GATE_EPS, GATE_TAU = 0.01, 0.005
+"""Contact gate: probability 1/2 at a 1 cm gap, width 5 mm."""
+F0 = 20.0
+"""Force unit (N)."""
+MU = 1.2
+"""Friction cone bound (largest sampled box-pad friction)."""
+NUM_CONTACTS = 16
+PARAMS = 5
+"""Per contact: load logit, magnitude, tangential direction (3)."""
+PAD_MASS = 0.5
+PAD_YAW_INERTIA = (
+  PAD_MASS / 12.0 * ((2 * PAD_HALF_SIZE[0]) ** 2 + (2 * PAD_HALF_SIZE[1]) ** 2)
+)
+PAD_YAW_INERTIA += 0.005
+"""Pad inertia about z plus the yaw joint armature (kg m^2)."""
+GRAVITY = 9.81
+
+
+def contact_geometry(
+  aux: torch.Tensor,
+  joint_pos: torch.Tensor,
+  xi: torch.Tensor,
+  pad_half: torch.Tensor,
+  table: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Gap d (B, 16), unit direction n of the normal force on the box (B, 16, 3) and
+  contact point x (B, 16, 3): pad 1, pad 2, then the box's 14 points vs the scene."""
+  num = aux.shape[0]
+  pos, yaw = pad_pose(joint_pos)
+  half = 0.5 * xi[:, :3]
+  d_pb, n_pb, x_pb = pad_box_distance(
+    pos, yaw_quat(yaw), pad_half.expand(num, 2, 3), aux[:, :3], aux[:, 3:7], half
+  )
+  points = box_points(aux[:, :3], aux[:, 3:7], half)
+  d_bs, n_bs = signed_distance(
+    points, table.expand(num, -1)[:, None].expand(-1, 14, -1)
+  )
+  return (
+    torch.cat([d_pb, d_bs], 1),
+    torch.cat([-n_pb, n_bs], 1),
+    torch.cat([x_pb, points], 1),
+  )
+
+
+class ImpulseDynamics(Dynamics):
+  """``Dynamics`` whose box and pad increments include predicted contact forces."""
+
+  def __init__(
+    self,
+    representation,
+    num_actions: int,
+    sim_ctx_dim: int,
+    action_scale: torch.Tensor,
+    action_offset: torch.Tensor,
+    hidden_dims: tuple[int, ...],
+    terrain_dim: int,
+    xi_low: torch.Tensor,
+    xi_high: torch.Tensor,
+    table: torch.Tensor,
+  ):
+    super().__init__(
+      representation,
+      num_actions,
+      sim_ctx_dim,
+      action_scale,
+      action_offset,
+      hidden_dims,
+      terrain_dim,
+    )
+    self._joint_pos = representation.joint_pos
+    self.prediction_dim = representation.prediction_dim
+    self.mlp = build_mlp(
+      self.mlp[0].in_features,
+      hidden_dims,
+      self.prediction_dim + NUM_CONTACTS * PARAMS,
+    )
+    nn_last = self.mlp[-1]
+    torch.nn.init.zeros_(nn_last.weight)
+    torch.nn.init.zeros_(nn_last.bias)
+    self.register_buffer("xi_low", xi_low.clone())
+    self.register_buffer("xi_high", xi_high.clone())
+    self.register_buffer("table", table.clone())
+    self.register_buffer("pad_half", torch.tensor(PAD_HALF_SIZE, device=table.device))
+
+  def forward(
+    self,
+    rep_state: torch.Tensor,
+    action: torch.Tensor,
+    aux_state: torch.Tensor,
+    sim_ctx: torch.Tensor,
+    terrain_feat: torch.Tensor | None = None,
+    held: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    aux, rep, _, _ = self.forward_full(
+      rep_state, action, aux_state, sim_ctx, terrain_feat
+    )
+    return aux, rep
+
+  def forward_full(
+    self,
+    rep_state: torch.Tensor,
+    action: torch.Tensor,
+    aux_state: torch.Tensor,
+    sim_ctx: torch.Tensor,
+    terrain_feat: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Next (aux, rep), contact probabilities (B, 16) and forces on the box (B, 16, 3)."""
+    inputs = [
+      self.state_normalizer(rep_state),
+      self.action_normalizer(self.proc(action)),
+      sim_ctx,
+    ]
+    if self.terrain_dim > 0:
+      inputs.append(terrain_feat)
+    y = self.mlp(torch.cat(inputs, dim=-1))
+    residual = y[:, : self.prediction_dim]
+    params = y[:, self.prediction_dim :].unflatten(-1, (NUM_CONTACTS, PARAMS))
+
+    xi = self.xi_low + 0.5 * (sim_ctx + 1.0) * (self.xi_high - self.xi_low)
+    joint_pos = self._joint_pos(rep_state)
+    d, n, x = contact_geometry(aux_state, joint_pos, xi, self.pad_half, self.table)
+    prob = torch.sigmoid((GATE_EPS - d) / GATE_TAU) * torch.sigmoid(params[..., 0])
+    magnitude = prob * F.softplus(params[..., 1]) * F0
+    t = params[..., 2:5]
+    t = t - (t * n).sum(-1, keepdim=True) * n
+    t_norm = torch.sqrt((t * t).sum(-1, keepdim=True) + 1e-8)
+    force = magnitude.unsqueeze(-1) * (n + MU * torch.tanh(t_norm) * t / t_norm)
+
+    # Box: gravity and contact forces through the rigid-body update, in the box frame.
+    rot_t = matrix_from_quat(aux_state[:, 3:7]).transpose(-1, -2)
+    mass = xi[:, 3:4]
+    sq = xi[:, :3] ** 2
+    inertia = mass / 12.0 * (sq.sum(-1, keepdim=True) - sq)
+    torque = torch.cross(x - aux_state[:, None, :3], force, dim=-1).sum(1)
+    dv = (rot_t @ force.sum(1).unsqueeze(-1)).squeeze(-1) * self.dt / mass
+    dv = dv + GRAVITY * self.dt * rep_state[:, 1:4]
+    dw = (rot_t @ torque.unsqueeze(-1)).squeeze(-1) * self.dt / inertia
+    # Pads: the reaction of their contact force.
+    pad_pos, _ = pad_pose(joint_pos)
+    reaction = -force[:, :2]
+    pad_torque = torch.cross(x[:, :2] - pad_pos, reaction, dim=-1)[..., 2:3]
+    dpad = torch.cat(
+      [reaction * self.dt / PAD_MASS, pad_torque * self.dt / PAD_YAW_INERTIA], -1
+    )
+    physics = torch.cat([dv, dw, dpad.flatten(1)], -1)
+    next_aux, next_rep = self._apply_prediction(
+      aux_state, rep_state, residual + physics, self.dt
+    )
+    return next_aux, next_rep, prob, force
+
+
+class ImpulseWorldModelLearner(WorldModelLearner):
+  """World-model learner for ``ImpulseDynamics``: the state loss plus contact BCE and
+  a force loss (units of ``F0``) against the simulator's contacts."""
+
+  def __init__(
+    self, *args, contact_weight: float = 1.0, force_weight: float = 1.0, **kw
+  ):
+    self.contact_weight, self.force_weight = contact_weight, force_weight
+    super().__init__(*args, **kw)
+
+  def update(self, data) -> dict[str, torch.Tensor]:
+    self.dynamics.train()
+    for p in self._all_params:
+      p.requires_grad_(True)
+    keys = ["state", "action", "sim_ctx", "terrain_id", "contact"]
+    batches = torch.stack([td.select(*keys) for td in data])
+    return self._captured_update(batches)
+
+  def _update_from(self, batches: TensorDict) -> dict[str, torch.Tensor]:
+    stats = []
+    for td in batches.unbind(0):
+      full_states, actions = td["state"], td["action"]
+      all_rep = self._compiled_represent(full_states)
+      all_aux = self.representation.extract_aux_state(full_states)
+      pred_rep, pred_aux, prob, force = self._compiled_rollout(
+        all_rep[:, 0],
+        actions,
+        all_aux[:, 0],
+        td["sim_ctx"][:, 0],
+        td["terrain_id"][:, 0],
+      )
+      loss_state, group_mse = self._compiled_compute_losses(
+        pred_rep, pred_aux, all_rep[:, 1:], all_aux[:, 1:]
+      )
+      labels = td["contact"][:, :-1]
+      found, true_force = labels[..., :3], labels[..., 3:].unflatten(-1, (3, 3))
+      # Any of the box's scene contacts, without torch.prod (its backward syncs).
+      p_free = torch.exp(torch.log1p(-prob[..., 2:].clamp(max=1 - 1e-6)).sum(-1))
+      p_found = torch.cat([prob[..., :2], (1.0 - p_free).unsqueeze(-1)], -1)
+      loss_contact = F.binary_cross_entropy(p_found.clamp(1e-6, 1 - 1e-6), found)
+      pred_force = torch.cat(
+        [force[..., :2, :], force[..., 2:, :].sum(-2, keepdim=True)], -2
+      )
+      loss_force = ((pred_force - true_force) / F0).pow(2).mean()
+      loss = (
+        loss_state + self.contact_weight * loss_contact + self.force_weight * loss_force
+      )
+      _optimize_step(self.optimizers, loss, self._all_params, max_norm=1.0)
+      head = torch.stack([loss_state, loss_contact, loss_force])
+      stats.append(torch.cat([head, group_mse]).detach())
+    names = ["state", "contact", "force", *self.loss_group_weights]
+    means = torch.stack(stats).mean(0)
+    return {f"Loss/{name}": m for name, m in zip(names, means, strict=True)}
+
+  def _rollout(self, init_rep, actions, init_aux, sim_ctx, terrain_ids, held=None):
+    rep, aux = init_rep, init_aux
+    reps, auxs, probs, forces = [], [], [], []
+    for k in range(actions.shape[1] - 1):
+      feat = self.terrain(aux, self.representation.joint_pos(rep), terrain_ids)
+      aux, rep, prob, force = self.dynamics.forward_full(
+        rep, actions[:, k], aux, sim_ctx, feat
+      )
+      reps.append(rep)
+      auxs.append(aux)
+      probs.append(prob)
+      forces.append(force)
+    stack = lambda xs: torch.stack(xs, dim=1)  # noqa: E731
+    return stack(reps), stack(auxs), stack(probs), stack(forces)

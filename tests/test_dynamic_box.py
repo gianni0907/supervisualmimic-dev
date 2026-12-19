@@ -100,9 +100,10 @@ def test_pad_touching_face():
   )
   # Thin side facing the box (yaw 0), then turned 90 deg (3 cm half width along x).
   pads = torch.tensor([[0.12, 0.0, 0.0], [0.14, 0.0, 0.0]])
-  dist, normal = _pad_distance(pads, torch.tensor([0.0, math.pi / 2]), *box)
+  dist, normal, point = _pad_distance(pads, torch.tensor([0.0, math.pi / 2]), *box)
   torch.testing.assert_close(dist[:, 0], torch.tensor([0.01, 0.01]), atol=1e-6, rtol=0)
   torch.testing.assert_close(normal[:, 0], torch.tensor([[1.0, 0.0, 0.0]] * 2))
+  torch.testing.assert_close(point[:, 0, 0], torch.tensor([0.1, 0.1]))
 
 
 def test_pad_box_distance_matches_mujoco():
@@ -113,7 +114,7 @@ def test_pad_box_distance_matches_mujoco():
   direction /= direction.norm(dim=-1, keepdim=True)
   pad_pos = pos + direction * (half.norm(dim=-1, keepdim=True) * 0.9 + 0.05)
   pad_yaw = math.pi * (2 * torch.rand(n, generator=gen, dtype=torch.float64) - 1)
-  dist, _ = _pad_distance(pad_pos, pad_yaw, pos, quat, half)
+  dist, _, _ = _pad_distance(pad_pos, pad_yaw, pos, quat, half)
   model = mujoco.MjModel.from_xml_string(_PAD_XML)
   data = mujoco.MjData(model)
   fromto = np.zeros(6)

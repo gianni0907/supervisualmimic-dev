@@ -1,0 +1,64 @@
+import torch
+
+from supervisualmimic.toy.impulse import ImpulseDynamics
+from supervisualmimic.toy.representation import ToyBoxRepresentation
+from supervisualmimic.toy.train import TABLE, XI_HIGH, XI_LOW, ToyProbe
+
+DT = 0.02
+
+
+def _setup():
+  rep = ToyBoxRepresentation()
+  rep.dt, rep.substep_coeff = DT, 5 / 8
+  probe = ToyProbe("cpu")
+  dyn = ImpulseDynamics(
+    rep,
+    8,
+    6,
+    torch.ones(8),
+    torch.zeros(8),
+    (64,),
+    probe.dim,
+    torch.tensor(XI_LOW),
+    torch.tensor(XI_HIGH),
+    torch.tensor(TABLE),
+  )
+  return rep, probe, dyn
+
+
+def _state(box_z: float, pad1_x: float) -> tuple[torch.Tensor, torch.Tensor]:
+  state = torch.zeros(1, 29)
+  state[0, :7] = torch.tensor([-0.1, 0.0, box_z, 1.0, 0.0, 0.0, 0.0])
+  state[0, 7:15] = torch.tensor([pad1_x, 0.0, 0.1, 0.0, -0.4, 0.3, 0.4, 0.0])
+  xi = torch.tensor([[0.2, 0.2, 0.2, 1.0, 0.7, 0.9]])
+  return state, xi
+
+
+def _step(rep, probe, dyn, state, xi):
+  lo, hi = torch.tensor(XI_LOW), torch.tensor(XI_HIGH)
+  aux, rs = rep.extract_aux_state(state), rep.represent(state)
+  feat = probe(aux, rep.joint_pos(rs), xi)
+  ctx = 2 * (xi - lo) / (hi - lo) - 1
+  return dyn.forward_full(rs, torch.zeros(1, 8), aux, ctx, feat)
+
+
+def test_free_fall_away_from_contacts():
+  rep, probe, dyn = _setup()
+  state, xi = _state(box_z=0.5, pad1_x=0.3)
+  next_aux, next_rep, prob, _ = _step(rep, probe, dyn, state, xi)
+  assert prob.max() < 1e-3
+  full = rep.reconstruct_full_state(next_aux, next_rep)
+  torch.testing.assert_close(full[0, 17], torch.tensor(-9.81 * DT), atol=1e-5, rtol=0)
+
+
+def test_floor_pushes_box_up_and_pad_gets_the_reaction():
+  rep, probe, dyn = _setup()
+  # Box resting on the floor, pad 1 touching its +x face.
+  state, xi = _state(box_z=0.1, pad1_x=-0.1 + 0.1 + 0.01)
+  next_aux, next_rep, prob, force = _step(rep, probe, dyn, state, xi)
+  assert prob[0, 0] > 0.3 and prob[0, 2:].max() > 0.3
+  assert force[0, 2:, 2].sum() > 0.0
+  assert force[0, 0, 0] < 0.0
+  full = rep.reconstruct_full_state(next_aux, next_rep)
+  assert full[0, 17] > -9.81 * DT
+  assert full[0, 21] > 0.0

@@ -35,6 +35,7 @@ from supervisualmimic.replay_buffer import FieldSpec, ReplayBuffer
 from supervisualmimic.runners.runner import Ratio
 from supervisualmimic.terrain.dynamic_box import toy_probes
 from supervisualmimic.toy.env_cfg import PAD_HALF_SIZE, pad_pose, toy_env_cfg
+from supervisualmimic.toy.impulse import ImpulseDynamics, ImpulseWorldModelLearner
 from supervisualmimic.toy.representation import ToyBoxRepresentation
 from supervisualmimic.toy.wm_video import WorldModelGhost, render_with_ghost
 
@@ -54,6 +55,8 @@ class ToyTrainCfg:
   max_iterations: int = 20_000
   probes: bool = True
   """Whether the world model reads the probe features (False: the no-probe variant)."""
+  impulse: bool = False
+  """World model with TGI-style contact forces (WM-b, ``toy/impulse.py``); needs probes."""
   p_squeezed: float = 0.5
   """Share of episodes that start with the box squeezed between the pads."""
   episode_length_s: float = 10.0
@@ -233,6 +236,29 @@ class ToyImagination:
     return TensorDict({"actor": actor, "critic": critic}, batch_size=[self.num_envs])
 
 
+def build_dynamics(
+  cfg: ToyTrainCfg,
+  rep: ToyBoxRepresentation,
+  probe: ToyProbe,
+  xi_low: torch.Tensor,
+  xi_high: torch.Tensor,
+) -> Dynamics:
+  """The world model of ``cfg``: SVM's MLP, or WM-b with contact forces."""
+  args = (
+    rep,
+    NUM_ACTIONS,
+    len(XI_LOW),
+    torch.ones(NUM_ACTIONS, device=xi_low.device),
+    torch.zeros(NUM_ACTIONS, device=xi_low.device),
+    tuple(cfg.dynamics_hidden_dims),
+    probe.dim if cfg.probes else 0,
+  )
+  if cfg.impulse:
+    assert cfg.probes, "the contact-force world model reads the probe features"
+    return ImpulseDynamics(*args, xi_low, xi_high, probe.table).to(xi_low.device)
+  return Dynamics(*args).to(xi_low.device)
+
+
 def _sample_goal(n: int, device: str) -> torch.Tensor:
   low, high = GOAL_RANGE
   return low + (high - low) * torch.rand(n, 1, device=device)
@@ -264,17 +290,9 @@ def train(cfg: ToyTrainCfg) -> None:
   rep.dt = env.step_dt
   rep.substep_coeff = (decimation + 1) / (2 * decimation)
   probe = ToyProbe(device)
-  dynamics = Dynamics(
-    rep,
-    NUM_ACTIONS,
-    len(XI_LOW),
-    torch.ones(NUM_ACTIONS, device=device),
-    torch.zeros(NUM_ACTIONS, device=device),
-    hidden_dims=cfg.dynamics_hidden_dims,
-    terrain_dim=probe.dim if cfg.probes else 0,
-  ).to(device)
   xi_low = torch.tensor(XI_LOW, device=device)
   xi_high = torch.tensor(XI_HIGH, device=device)
+  dynamics = build_dynamics(cfg, rep, probe, xi_low, xi_high)
 
   schema = {
     "state": FieldSpec(rep.full_state_dim),
@@ -285,10 +303,12 @@ def train(cfg: ToyTrainCfg) -> None:
     "sim_ctx": FieldSpec(len(XI_LOW)),
     "xi": FieldSpec(len(XI_LOW)),
     "goal": FieldSpec(1),
+    "contact": FieldSpec(12),
   }
   buffer = ReplayBuffer(schema, cfg.buffer_size, cfg.num_envs, device)
   # The learner reads the probe input under the key "terrain_id".
-  wm_learner = WorldModelLearner(
+  learner_cls = ImpulseWorldModelLearner if cfg.impulse else WorldModelLearner
+  wm_learner = learner_cls(
     dynamics, rep, cfg.wm, device=device, terrain=probe if cfg.probes else None
   )
   imagination = ToyImagination(
@@ -372,6 +392,7 @@ def train(cfg: ToyTrainCfg) -> None:
             "sim_ctx": sim_ctx,
             "xi": xi,
             "goal": goal,
+            "contact": obs["contact"],
           },
           batch_size=[cfg.num_envs],
         )

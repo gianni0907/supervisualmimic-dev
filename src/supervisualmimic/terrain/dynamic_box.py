@@ -102,8 +102,9 @@ def pad_box_distance(
   box_quat: torch.Tensor,
   half_size: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-  """Signed distance (B, K) between each pad (B, K, ...) and the box (B, ...), and the
-  box surface normal (B, K, 3) at the closest point, pointing away from the box."""
+  """Signed distance (B, K) between each pad (B, K, ...) and the box (B, ...), the
+  box surface normal (B, K, 3) at the closest point, pointing away from the box, and
+  that point on the box surface (B, K, 3)."""
   # ponytail: 14 points per box both ways; an edge crossing a face away from them is missed.
   k = pad_pos.shape[1]
   pad_pts = box_points(pad_pos, pad_quat, pad_half)
@@ -114,7 +115,13 @@ def pad_box_distance(
   d_box, n_box = box_sdf(
     box_pts, pad_pos[:, :, None], pad_quat[:, :, None], pad_half[:, :, None]
   )
-  return _closest(torch.cat([d_pad, d_box], -1), torch.cat([n_pad, -n_box], -2))
+  # Pad points project onto the box surface along its normal; box points lie on it.
+  on_box = torch.cat([pad_pts - d_pad.unsqueeze(-1) * n_pad, box_pts], -2)
+  dist = torch.cat([d_pad, d_box], -1)
+  idx = dist.argmin(-1, keepdim=True)
+  pick = idx.unsqueeze(-1).expand(*idx.shape, 3)
+  normal = torch.cat([n_pad, -n_box], -2).gather(-2, pick).squeeze(-2)
+  return dist.gather(-1, idx).squeeze(-1), normal, on_box.gather(-2, pick).squeeze(-2)
 
 
 def toy_probes(
@@ -137,7 +144,7 @@ def toy_probes(
   table = table.expand(num, -1)
   pad_quat = yaw_quat(pad_yaw)
   pad_half_t = pad_half.expand(num, 2, 3)
-  d_pb, n_pb = pad_box_distance(
+  d_pb, n_pb, _ = pad_box_distance(
     pad_pos, pad_quat, pad_half_t, box_pos, box_quat, half_size
   )
   pad_pts = box_points(pad_pos, pad_quat, pad_half_t).flatten(1, 2)
