@@ -9,6 +9,7 @@ import torch
 from supervisualmimic.representations import (
   GenCoordRepresentation,
   StateRepresentation,
+  compute_gencoord_state,
 )
 from supervisualmimic.utils.helpers import quat_to_rot6d
 
@@ -24,16 +25,21 @@ class ToyBoxRepresentation(GenCoordRepresentation):
   """Gencoord with the box as root and the eight pad joints (x, y, z, yaw per pad).
 
   Full state: [box_pos(3), box_quat(4), pad_pos(8), box_lin_vel(3),
-  box_ang_vel(3), pad_vel(8)], world frame (29).
+  box_ang_vel(3), pad_vel(8)], world frame (29), then the pad target offsets (8).
   Rep state:  [z(1), g_b(3), v_b(3), w_b(3), pad_pos(8), pad_vel(8),
-  box_pos(3), box_rot6d(6)] (35): the gencoord state plus the box world pose.
-  Prediction: [Δv_b(3), Δw_b(3), Δpad_vel(8)] (14), as gencoord.
+  box_pos(3), box_rot6d(6), pad_offset(8)] (43): the gencoord state plus the box
+  world pose and the target offsets.
+  Prediction: [Δv_b(3), Δw_b(3), Δpad_vel(8)] (14), as gencoord, then Δpad_offset(8).
   """
 
   def __init__(self, device: torch.device | str = "cpu"):
     super().__init__(NUM_JOINTS, torch.zeros(NUM_JOINTS, device=device))
+    self._base_full = self.full_state_dim
     self._base_dim = self.rep_state_dim
-    self.rep_state_dim += 9
+    self._base_pred = self.prediction_dim
+    self.full_state_dim += NUM_JOINTS
+    self.rep_state_dim += 9 + NUM_JOINTS
+    self.prediction_dim += NUM_JOINTS
 
   def bind(self, env: ManagerBasedRlEnv, sim_context: SimContext) -> None:
     StateRepresentation.bind(self, env, sim_context)
@@ -44,7 +50,13 @@ class ToyBoxRepresentation(GenCoordRepresentation):
     )
 
   def represent(self, full_state: torch.Tensor) -> torch.Tensor:
-    return self._with_pose(super().represent(full_state), full_state[..., :7])
+    flat = full_state[..., : self._base_full].reshape(-1, self._base_full)
+    base = compute_gencoord_state(flat).reshape(*full_state.shape[:-1], -1)
+    offset = full_state[..., self._base_full :]
+    return torch.cat([self._with_pose(base, full_state[..., :7]), offset], -1)
+
+  def _offset(self, rep_state: torch.Tensor) -> torch.Tensor:
+    return rep_state[..., self.rep_state_dim - NUM_JOINTS :]
 
   def apply_prediction(
     self,
@@ -54,19 +66,26 @@ class ToyBoxRepresentation(GenCoordRepresentation):
     dt: float,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     next_aux, next_base = super().apply_prediction(
-      aux_state, curr_rep_state[..., : self._base_dim], prediction, dt
+      aux_state,
+      curr_rep_state[..., : self._base_dim],
+      prediction[..., : self._base_pred],
+      dt,
     )
-    return next_aux, self._with_pose(next_base, next_aux)
+    offset = self._offset(curr_rep_state) + prediction[..., self._base_pred :]
+    return next_aux, torch.cat([self._with_pose(next_base, next_aux), offset], -1)
 
   def reconstruct_full_state(
     self, aux_state: torch.Tensor, rep_state: torch.Tensor
   ) -> torch.Tensor:
-    return super().reconstruct_full_state(aux_state, rep_state[..., : self._base_dim])
+    base = super().reconstruct_full_state(aux_state, rep_state[..., : self._base_dim])
+    return torch.cat([base, self._offset(rep_state)], -1)
 
   def loss_blocks(
     self, rep_state: torch.Tensor, aux_state: torch.Tensor
   ) -> dict[str, torch.Tensor]:
-    return super().loss_blocks(rep_state[..., : self._base_dim], aux_state)
+    blocks = super().loss_blocks(rep_state[..., : self._base_dim], aux_state)
+    blocks["joint_pos"] = torch.cat([blocks["joint_pos"], self._offset(rep_state)], -1)
+    return blocks
 
   def joint_state(self, rep_state: torch.Tensor) -> torch.Tensor:
     return super().joint_state(rep_state[..., : self._base_dim])

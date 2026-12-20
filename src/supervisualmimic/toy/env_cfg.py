@@ -41,6 +41,8 @@ MAX_STEP = 0.05
 """Largest pad position target offset per policy step (m)."""
 MAX_YAW_STEP = 0.25
 """Largest pad yaw target offset per policy step (rad)."""
+MAX_OFFSET = (0.06, 0.06, 0.06, 0.1)
+"""Largest pad target offset from the joint position, per pad joint: effort / kp."""
 
 
 def pad_pose(joint_pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -118,17 +120,35 @@ class PadDeltaActionCfg(BaseActionCfg):
 
 
 class PadDeltaAction(BaseAction):
-  """Target = pad joint position at the start of the step + scale * clip(action, -1, 1).
+  """Target = previous target + scale * clip(action, -1, 1); on an episode's first
+  step the previous target is the pad joint position.
 
-  The target is held over the substeps and clipped to the joint (workspace) limits.
+  The target stays within ``MAX_OFFSET`` of the joint position and within the joint
+  (workspace) limits, and is held over the substeps.
   """
+
+  def __init__(self, cfg: BaseActionCfg, env: ManagerBasedRlEnv):
+    super().__init__(cfg, env)
+    self._max_offset = torch.tensor(MAX_OFFSET * 2, device=self.device)
+
+  def _fresh(self) -> torch.Tensor:
+    return (self._env.episode_length_buf == 0).unsqueeze(-1)
 
   def process_actions(self, actions: torch.Tensor) -> None:
     self._raw_actions[:] = actions
     pos = self._entity.data.joint_pos[:, self._target_ids]
     lim = self._entity.data.joint_pos_limits[:, self._target_ids]
-    target = pos + actions.clamp(-1.0, 1.0) * self._scale
+    prev = torch.where(self._fresh(), pos, self._processed_actions)
+    offset = prev + actions.clamp(-1.0, 1.0) * self._scale - pos
+    target = pos + torch.maximum(
+      torch.minimum(offset, self._max_offset), -self._max_offset
+    )
     self._processed_actions = torch.clamp(target, lim[..., 0], lim[..., 1])
+
+  def offset(self) -> torch.Tensor:
+    """Target minus joint position (8); zero before an episode's first step."""
+    pos = self._entity.data.joint_pos[:, self._target_ids]
+    return torch.where(self._fresh(), 0.0, self._processed_actions - pos)
 
   def apply_actions(self) -> None:
     self._entity.set_joint_position_target(
@@ -258,6 +278,11 @@ def box_pose(env: ManagerBasedRlEnv) -> torch.Tensor:
   return torch.cat([d.root_link_pos_w, d.root_link_quat_w], -1)
 
 
+def pad_offset(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Pad position target minus joint position (8)."""
+  return env.action_manager.get_term("pads").offset()
+
+
 def box_vel(env: ManagerBasedRlEnv) -> torch.Tensor:
   """Box linear and angular velocity, world frame (6)."""
   d = env.scene["box"].data
@@ -307,12 +332,14 @@ def toy_env_cfg(
     "pad_vel": ObservationTermCfg(func=pad_vel),
     "actions": ObservationTermCfg(func=last_action),
   }
-  # SVM's gencoord layout: box as root, pad joints as joints (29).
+  # SVM's gencoord layout: box as root, pad joints as joints (29), then the pad
+  # target offsets (8).
   state_terms = {
     "box_pose": ObservationTermCfg(func=box_pose),
     "pad_pos": ObservationTermCfg(func=pad_pos),
     "box_vel": ObservationTermCfg(func=box_vel),
     "pad_vel": ObservationTermCfg(func=pad_vel),
+    "pad_offset": ObservationTermCfg(func=pad_offset),
   }
   box_geom = SceneEntityCfg("box", geom_names=("box",))
   pad_geoms = SceneEntityCfg("robot", geom_names=("pad1", "pad2"))

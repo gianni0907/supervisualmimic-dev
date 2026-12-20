@@ -18,7 +18,8 @@ SQUEEZE_S, LIFT_S, LIFT_M, DEPTH_M = 0.5, 1.0, 0.2, 0.02
 
 
 class ScriptedPolicy:
-  """Tracks per-env pad waypoints, yaw held; the phase follows the time since the last reset."""
+  """Steers the pad targets to per-env waypoints, yaw held; the phase follows the time
+  since the last reset."""
 
   def __init__(self, env: ManagerBasedRlEnv):
     self.env = env
@@ -44,8 +45,12 @@ class ScriptedPolicy:
     squeeze[..., 2] += lift[:, None]
     push = self.c0[:, None].expand(-1, 2, -1).clone()
     goal = torch.where(self.held[:, None, None], squeeze, push)
-    move = (goal - pos) / MAX_STEP
-    turn = ((self.yaw0 - yaw) / MAX_YAW_STEP)[..., None]
+    target = (
+      env.scene["robot"].data.joint_pos + env.action_manager.get_term("pads").offset()
+    )
+    target_pos, target_yaw = pad_pose(target)
+    move = (goal - target_pos) / MAX_STEP
+    turn = ((self.yaw0 - target_yaw) / MAX_YAW_STEP)[..., None]
     return torch.cat([move, turn], -1).clamp(-1.0, 1.0).reshape(-1, 8)
 
 

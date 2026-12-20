@@ -99,7 +99,7 @@ class ScriptedInteractions:
 
   def __call__(self, xi: torch.Tensor) -> torch.Tensor:
     env = self.env
-    pos, yaw = pad_pose(env.scene["robot"].data.joint_pos)
+    pos, yaw = pad_pose(_commanded(env))
     new = env.episode_length_buf == 0
     self.s0[new] = pos[new]
     self._new_episodes(new, xi)
@@ -178,6 +178,13 @@ def _pad_action(
   return torch.cat([move, (turn / MAX_YAW_STEP)[..., None]], -1).clamp(-1, 1).flatten(1)
 
 
+def _commanded(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Pad position targets (N, 8): joint position plus the action term's offset."""
+  return (
+    env.scene["robot"].data.joint_pos + env.action_manager.get_term("pads").offset()
+  )
+
+
 class RandomTargets:
   """Smooth random pad targets: Ornstein-Uhlenbeck around the box area, and in yaw."""
 
@@ -189,7 +196,7 @@ class RandomTargets:
 
   def __call__(self, xi: torch.Tensor) -> torch.Tensor:
     env = self.env
-    pos, yaw = pad_pose(env.scene["robot"].data.joint_pos)
+    pos, yaw = pad_pose(_commanded(env))
     new = env.episode_length_buf == 0
     self.targets[new], self.yaw_targets[new] = pos[new], yaw[new]
     dt = env.step_dt

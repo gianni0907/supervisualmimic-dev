@@ -27,7 +27,7 @@ def _setup():
 
 
 def _state(box_z: float, pad1_x: float) -> tuple[torch.Tensor, torch.Tensor]:
-  state = torch.zeros(1, 29)
+  state = torch.zeros(1, 37)
   state[0, :7] = torch.tensor([-0.1, 0.0, box_z, 1.0, 0.0, 0.0, 0.0])
   state[0, 7:15] = torch.tensor([pad1_x, 0.0, 0.1, 0.0, -0.4, 0.3, 0.4, 0.0])
   xi = torch.tensor([[0.2, 0.2, 0.2, 1.0, 0.7, 0.9]])

@@ -191,6 +191,7 @@ class ImpulseDynamics(Dynamics):
     wrench = torch.cat([reaction / F0, yaw_moment / (F0 * PAD_HALF_SIZE[1])], -1)
     dpad = (b_pad @ wrench.unsqueeze(-1)).squeeze(-1)
     physics = torch.cat([dv, dw, dpad.flatten(1)], -1)
+    physics = F.pad(physics, (0, self.prediction_dim - physics.shape[-1]))
     next_aux, next_rep = self._apply_prediction(
       aux_state, rep_state, residual + physics, self.dt
     )
