@@ -51,7 +51,7 @@ def test_free_fall_away_from_contacts():
   torch.testing.assert_close(full[0, 17], torch.tensor(-9.81 * DT), atol=1e-5, rtol=0)
 
 
-def test_floor_pushes_box_up_and_pad_gets_the_reaction():
+def test_floor_pushes_box_up_and_pad_pushes_it_away():
   rep, probe, dyn = _setup()
   # Box resting on the floor, pad 1 touching its +x face.
   state, xi = _state(box_z=0.1, pad1_x=-0.1 + 0.1 + 0.01)
@@ -61,4 +61,15 @@ def test_floor_pushes_box_up_and_pad_gets_the_reaction():
   assert force[0, 0, 0] < 0.0
   full = rep.reconstruct_full_state(next_aux, next_rep)
   assert full[0, 17] > -9.81 * DT
-  assert full[0, 21] > 0.0
+
+
+def test_pad_moment_turns_box():
+  rep, probe, dyn = _setup()
+  state, xi = _state(box_z=0.1, pad1_x=-0.1 + 0.1 + 0.01)
+  yaw_rate = []
+  for bias in (0.0, 5.0):
+    with torch.no_grad():
+      dyn.mlp[-1].bias[dyn.prediction_dim + 7] = bias  # pad 1, moment about its z axis
+    next_aux, next_rep, _, _ = _step(rep, probe, dyn, state, xi)
+    yaw_rate.append(rep.reconstruct_full_state(next_aux, next_rep)[0, 20])
+  assert yaw_rate[1] > yaw_rate[0] + 0.1

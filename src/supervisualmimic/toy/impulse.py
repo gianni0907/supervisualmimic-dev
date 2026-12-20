@@ -7,9 +7,15 @@ against the floor and table) gets a force on the box
   F_k = p_k * softplus(m_k) * F0 * (n_k + mu * tanh(|t_k|) * t_k / |t_k|)
 
 with d_k, n_k and the contact point x_k from the analytic geometry and l_k, m_k, t_k
-learned. The box velocity increments are gravity plus the forces through the exact
-rigid-body update (mass and inertia from the sim context), plus a learned residual;
-each pad gets the reaction -F_k on top of its learned increment.
+learned. Each pad contact also carries a moment, in the pad frame
+
+  M_k = p_k * softplus(m_k) * F0 * (mu_z, h_y, h_z) * tanh(r_k)
+
+(torsion, and the center of pressure inside the pad face). The box velocity
+increments are gravity plus the forces and moments through the exact rigid-body
+update (mass and inertia from the sim context), plus a learned residual. Each pad's
+increment is its learned residual plus B_k Q_k, with Q_k the pad's reaction wrench
+(force, moment about its yaw axis) and B_k a learned effective inverse inertia.
 """
 
 from __future__ import annotations
@@ -32,15 +38,13 @@ F0 = 20.0
 """Force unit (N)."""
 MU = 1.2
 """Friction cone bound (largest sampled box-pad friction)."""
+MU_Z = 0.02
+"""Torsional friction arm (m)."""
 NUM_CONTACTS = 16
-PARAMS = 5
-"""Per contact: load logit, magnitude, tangential direction (3)."""
-PAD_MASS = 0.5
-PAD_YAW_INERTIA = (
-  PAD_MASS / 12.0 * ((2 * PAD_HALF_SIZE[0]) ** 2 + (2 * PAD_HALF_SIZE[1]) ** 2)
-)
-PAD_YAW_INERTIA += 0.005
-"""Pad inertia about z plus the yaw joint armature (kg m^2)."""
+PARAMS = 8
+"""Per contact: load logit, magnitude, tangential direction (3), moment (3, pads only)."""
+PAD_DOF = 4
+"""Pad increments driven by its wrench: velocity (3), yaw rate."""
 GRAVITY = 9.81
 
 
@@ -100,7 +104,7 @@ class ImpulseDynamics(Dynamics):
     self.mlp = build_mlp(
       self.mlp[0].in_features,
       hidden_dims,
-      self.prediction_dim + NUM_CONTACTS * PARAMS,
+      self.prediction_dim + NUM_CONTACTS * PARAMS + 2 * PAD_DOF * PAD_DOF,
     )
     nn_last = self.mlp[-1]
     torch.nn.init.zeros_(nn_last.weight)
@@ -109,6 +113,8 @@ class ImpulseDynamics(Dynamics):
     self.register_buffer("xi_high", xi_high.clone())
     self.register_buffer("table", table.clone())
     self.register_buffer("pad_half", torch.tensor(PAD_HALF_SIZE, device=table.device))
+    arm = (MU_Z, PAD_HALF_SIZE[1], PAD_HALF_SIZE[2])
+    self.register_buffer("m_arm", torch.tensor(arm, device=table.device))
 
   def forward(
     self,
@@ -142,7 +148,9 @@ class ImpulseDynamics(Dynamics):
       inputs.append(terrain_feat)
     y = self.mlp(torch.cat(inputs, dim=-1))
     residual = y[:, : self.prediction_dim]
-    params = y[:, self.prediction_dim :].unflatten(-1, (NUM_CONTACTS, PARAMS))
+    split = self.prediction_dim + NUM_CONTACTS * PARAMS
+    params = y[:, self.prediction_dim : split].unflatten(-1, (NUM_CONTACTS, PARAMS))
+    b_pad = y[:, split:].unflatten(-1, (2, PAD_DOF, PAD_DOF))
 
     xi = self.xi_low + 0.5 * (sim_ctx + 1.0) * (self.xi_high - self.xi_low)
     joint_pos = self._joint_pos(rep_state)
@@ -153,6 +161,18 @@ class ImpulseDynamics(Dynamics):
     t = t - (t * n).sum(-1, keepdim=True) * n
     t_norm = torch.sqrt((t * t).sum(-1, keepdim=True) + 1e-8)
     force = magnitude.unsqueeze(-1) * (n + MU * torch.tanh(t_norm) * t / t_norm)
+    # Pad moments: pad frame (x along the thin axis) rotated by the pad yaw to world.
+    pad_pos, pad_yaw = pad_pose(joint_pos)
+    m_loc = magnitude[:, :2, None] * self.m_arm * torch.tanh(params[:, :2, 5:8])
+    c, s = torch.cos(pad_yaw), torch.sin(pad_yaw)
+    moment = torch.stack(
+      [
+        c * m_loc[..., 0] - s * m_loc[..., 1],
+        s * m_loc[..., 0] + c * m_loc[..., 1],
+        m_loc[..., 2],
+      ],
+      -1,
+    )
 
     # Box: gravity and contact forces through the rigid-body update, in the box frame.
     rot_t = matrix_from_quat(aux_state[:, 3:7]).transpose(-1, -2)
@@ -160,16 +180,16 @@ class ImpulseDynamics(Dynamics):
     sq = xi[:, :3] ** 2
     inertia = mass / 12.0 * (sq.sum(-1, keepdim=True) - sq)
     torque = torch.cross(x - aux_state[:, None, :3], force, dim=-1).sum(1)
+    torque = torque + moment.sum(1)
     dv = (rot_t @ force.sum(1).unsqueeze(-1)).squeeze(-1) * self.dt / mass
     dv = dv + GRAVITY * self.dt * rep_state[:, 1:4]
     dw = (rot_t @ torque.unsqueeze(-1)).squeeze(-1) * self.dt / inertia
-    # Pads: the reaction of their contact force.
-    pad_pos, _ = pad_pose(joint_pos)
+    # Pads: their reaction wrench (force, moment about the yaw axis) through learned B.
     reaction = -force[:, :2]
-    pad_torque = torch.cross(x[:, :2] - pad_pos, reaction, dim=-1)[..., 2:3]
-    dpad = torch.cat(
-      [reaction * self.dt / PAD_MASS, pad_torque * self.dt / PAD_YAW_INERTIA], -1
-    )
+    yaw_moment = torch.cross(x[:, :2] - pad_pos, reaction, dim=-1)[..., 2:3]
+    yaw_moment = yaw_moment - moment[..., 2:3]
+    wrench = torch.cat([reaction / F0, yaw_moment / (F0 * PAD_HALF_SIZE[1])], -1)
+    dpad = (b_pad @ wrench.unsqueeze(-1)).squeeze(-1)
     physics = torch.cat([dv, dw, dpad.flatten(1)], -1)
     next_aux, next_rep = self._apply_prediction(
       aux_state, rep_state, residual + physics, self.dt
