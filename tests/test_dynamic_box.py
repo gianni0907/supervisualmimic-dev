@@ -182,4 +182,24 @@ def test_box_points_and_probe_shape():
     torch.full((3, 3), 0.1),
     _TABLE,
   )
-  assert feats.shape == (3, 72)
+  assert feats.shape == (3, 88)
+
+
+def test_pad_corner_distances_flush_and_yawed():
+  def corners(yaw: float) -> torch.Tensor:
+    feats = toy_probes(
+      torch.tensor([[[0.11, 0.0, 0.2], [-0.5, 0.0, 0.2]]]),
+      torch.tensor([[yaw, 0.0]]),
+      _PAD_HALF_T,
+      torch.tensor([[0.0, 0.0, 0.2]]),
+      torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+      torch.full((1, 3), 0.1),
+      _TABLE,
+    )
+    return 0.25 * feats[0, 72:80]
+
+  flush = corners(0.0).sort().values
+  torch.testing.assert_close(flush[:4], torch.zeros(4), atol=1e-6, rtol=0)
+  torch.testing.assert_close(flush[4:], torch.full((4,), 0.02), atol=1e-6, rtol=0)
+  yawed = corners(0.3)
+  assert yawed.min() < -0.005 and yawed.max() > 0.025

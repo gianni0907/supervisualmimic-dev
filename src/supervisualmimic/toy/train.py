@@ -68,6 +68,12 @@ class ToyTrainCfg:
   actor_hidden_dims: tuple[int, ...] = (512, 256, 128)
   critic_hidden_dims: tuple[int, ...] = (256, 128)
   termination_softness: float = 0.05
+  pad_corner_probes: bool = True
+  """Whether the probes include the pad corners' distances to the box (16)."""
+  actor_pad_corners: bool = False
+  """Whether the actor also observes the pad corners' distances to the box (16)."""
+  action_rate: float = 0.01
+  """Weight of the action-rate penalty."""
   grad_cap: float = 0.0
   """Per-trajectory cap on the imagination gradient, in multiples of the batch
   median, at every step's actions and state (0: off)."""
@@ -89,14 +95,28 @@ class ToyTrainCfg:
   )
 
 
+PAD_CORNER_DIM = 16
+"""Probe features 72:88: the pad corners' distances to the box."""
+
+
+def actor_input(
+  rep_state: torch.Tensor, goal: torch.Tensor, probes: torch.Tensor, pad_corners: bool
+) -> torch.Tensor:
+  """Actor observation: rep state, goal, and optionally the pad corner distances."""
+  parts = [rep_state, goal]
+  if pad_corners:
+    parts.append(probes[:, -PAD_CORNER_DIM:])
+  return torch.cat(parts, -1)
+
+
 class ToyProbe(nn.Module):
-  """The 72 probe features, in the ``terrain(aux, joint_pos, ids)`` form the world
+  """The 72 probe features (88 with the pad corners), in the ``terrain(aux, joint_pos, ids)`` form the world
   model learner calls; ``ids`` holds the raw sim context (box sides first)."""
 
-  dim = 72
-
-  def __init__(self, device: str) -> None:
+  def __init__(self, device: str, pad_corners: bool = True) -> None:
     super().__init__()
+    self.pad_corners = pad_corners
+    self.dim = 72 + (PAD_CORNER_DIM if pad_corners else 0)
     self.register_buffer("table", torch.tensor(TABLE, device=device), persistent=False)
     self.register_buffer(
       "pad_half", torch.tensor(PAD_HALF_SIZE, device=device), persistent=False
@@ -114,6 +134,7 @@ class ToyProbe(nn.Module):
       aux[:, 3:7],
       0.5 * xi[:, :3],
       self.table,
+      pad_corners=self.pad_corners,
     )
 
 
@@ -142,9 +163,12 @@ def lift_reward(
   xi: torch.Tensor,
   action: torch.Tensor,
   last_action: torch.Tensor,
+  action_rate: float = 0.01,
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Squeeze-lift reward (doc §9.2) and the lift of the box's lowest point (m)."""
-  terms, lift = lift_reward_terms(rep_state, probes, goal, xi, action, last_action)
+  terms, lift = lift_reward_terms(
+    rep_state, probes, goal, xi, action, last_action, action_rate
+  )
   return sum(terms.values()), lift
 
 
@@ -155,6 +179,7 @@ def lift_reward_terms(
   xi: torch.Tensor,
   action: torch.Tensor,
   last_action: torch.Tensor,
+  action_rate: float = 0.01,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
   """Weighted terms of the squeeze-lift reward and the lift of the box's lowest point."""
   g_b = rep_state[:, 1:4]
@@ -170,7 +195,7 @@ def lift_reward_terms(
     "lift_narrow": 1.0 * grip * torch.exp(-error_sq / 0.05**2),
     "approach": 0.5 * torch.exp(-(pad_box.clamp(min=0.0) ** 2) / 0.2**2).mean(-1),
     "contact": 0.5 * grip,
-    "action_rate": -0.01 * (action - last_action).pow(2).sum(-1),
+    "action_rate": -action_rate * (action - last_action).pow(2).sum(-1),
   }
   return terms, lift
 
@@ -214,6 +239,8 @@ class ToyImagination:
     batch_size: int,
     softness: float,
     grad_cap: float = 0.0,
+    actor_pad_corners: bool = False,
+    action_rate: float = 0.01,
   ) -> None:
     self.dynamics = dynamics
     self.representation = representation
@@ -224,6 +251,8 @@ class ToyImagination:
     self.num_actions = NUM_ACTIONS
     self.softness = softness
     self.grad_cap = grad_cap
+    self.actor_pad_corners = actor_pad_corners
+    self.action_rate = action_rate
     self.max_step_reward = representation.dt * 3.0
 
   def sample_initial_states(self) -> TensorDict:
@@ -250,7 +279,13 @@ class ToyImagination:
     self.rep_state = cap_rows(self.rep_state, self.grad_cap)
     self._update_probes()
     reward, _ = lift_reward(
-      self.rep_state, self.probes, self.goal, self.xi, actions, self.last_actions
+      self.rep_state,
+      self.probes,
+      self.goal,
+      self.xi,
+      actions,
+      self.last_actions,
+      self.action_rate,
     )
     self.last_actions = actions
     term = box_out(self.aux, self.softness)
@@ -261,7 +296,7 @@ class ToyImagination:
     self.probes = self.probe(self.aux, joint_pos, self.xi)
 
   def _obs(self) -> TensorDict:
-    actor = torch.cat([self.rep_state, self.goal], -1)
+    actor = actor_input(self.rep_state, self.goal, self.probes, self.actor_pad_corners)
     critic = torch.cat([actor, self.sim_ctx, self.probes], -1)
     return TensorDict({"actor": actor, "critic": critic}, batch_size=[self.num_envs])
 
@@ -319,7 +354,8 @@ def train(cfg: ToyTrainCfg) -> None:
   rep = ToyBoxRepresentation(device).to(device)
   rep.dt = env.step_dt
   rep.substep_coeff = (decimation + 1) / (2 * decimation)
-  probe = ToyProbe(device)
+  assert cfg.pad_corner_probes or not cfg.actor_pad_corners
+  probe = ToyProbe(device, cfg.pad_corner_probes)
   xi_low = torch.tensor(XI_LOW, device=device)
   xi_high = torch.tensor(XI_HIGH, device=device)
   dynamics = build_dynamics(cfg, rep, probe, xi_low, xi_high)
@@ -350,8 +386,10 @@ def train(cfg: ToyTrainCfg) -> None:
     cfg.policy.batch_size,
     cfg.termination_softness,
     cfg.grad_cap,
+    cfg.actor_pad_corners,
+    cfg.action_rate,
   )
-  actor_dim = rep.rep_state_dim + 1
+  actor_dim = rep.rep_state_dim + 1 + (PAD_CORNER_DIM if cfg.actor_pad_corners else 0)
   actor = Actor(actor_dim, cfg.actor_hidden_dims).to(device)
   critic = build_mlp(actor_dim + len(XI_LOW) + probe.dim, cfg.critic_hidden_dims, 1).to(
     device
@@ -398,7 +436,8 @@ def train(cfg: ToyTrainCfg) -> None:
       xi = obs["sim_context"]
       sim_ctx = 2.0 * (xi - xi_low) / (xi_high - xi_low) - 1.0
       rep_state = rep.represent(state)
-      actor_obs = torch.cat([rep_state, goal], -1)
+      probes = probe(rep.extract_aux_state(state), rep.joint_pos(rep_state), xi)
+      actor_obs = actor_input(rep_state, goal, probes, cfg.actor_pad_corners)
       mean = actor(TensorDict({"actor": actor_obs}, batch_size=[cfg.num_envs]))
       action = learner.explore(mean).clamp(-1.0, 1.0)
       prev_action = env.action_manager.action.clone()
@@ -438,6 +477,7 @@ def train(cfg: ToyTrainCfg) -> None:
         xi,
         action,
         prev_action,
+        cfg.action_rate,
       )
       reward = sum(terms.values())
       alive = (~dones).float()

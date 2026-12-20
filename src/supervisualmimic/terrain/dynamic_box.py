@@ -133,9 +133,11 @@ def toy_probes(
   half_size: torch.Tensor,
   table: torch.Tensor,
   reach: float = 0.25,
+  pad_corners: bool = True,
 ) -> torch.Tensor:
-  """Probe features (B, 72) of the toy: pads vs box (8), pads vs scene (8), box
-  corners and face centers vs scene (56). ``pad_pos`` (B, 2, 3), ``pad_yaw`` (B, 2),
+  """Probe features (B, 72 or 88) of the toy: pads vs box (8), pads vs scene (8), box
+  corners and face centers vs scene (56), and with ``pad_corners`` the signed distance
+  to the box of each pad's 8 corners (16, as ``clip(d / reach, -1, 1)``). ``pad_pos`` (B, 2, 3), ``pad_yaw`` (B, 2),
   ``pad_half`` (3,),
   box pose (B, 3), (B, 4), ``half_size`` (B, 3), ``table`` (B, 10) or (10,).
   Normals stay in the world frame."""
@@ -152,11 +154,17 @@ def toy_probes(
   d_ps, n_ps = _closest(d_ps.unflatten(1, (2, 14)), n_ps.unflatten(1, (2, 14)))
   corners = box_points(box_pos, box_quat, half_size)
   d_bs, n_bs = signed_distance(corners, table[:, None].expand(-1, 14, -1))
-  return torch.cat(
-    [
-      probe_features(d_pb, n_pb, reach),
-      probe_features(d_ps, n_ps, reach),
-      probe_features(d_bs, n_bs, reach),
-    ],
-    dim=-1,
-  )
+  feats = [
+    probe_features(d_pb, n_pb, reach),
+    probe_features(d_ps, n_ps, reach),
+    probe_features(d_bs, n_bs, reach),
+  ]
+  if pad_corners:
+    d_pc, _ = box_sdf(
+      pad_pts.unflatten(1, (2, 14))[:, :, :8],
+      box_pos[:, None, None],
+      box_quat[:, None, None],
+      half_size[:, None, None],
+    )
+    feats.append((d_pc.flatten(1) / reach).clamp(-1.0, 1.0))
+  return torch.cat(feats, dim=-1)

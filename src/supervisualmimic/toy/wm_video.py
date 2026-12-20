@@ -126,18 +126,24 @@ class WmVideoCfg:
   p_squeezed: float = 0.5
   seed: int = 0
   device: str = "cuda:0"
+  viewer: bool = False
+  """Run the policy in the MuJoCo viewer (one env, no ghosts) instead of a video."""
+  goal: float = 0.25
+  """Lift target (m) in the viewer."""
 
 
 def main(cfg: WmVideoCfg) -> None:
   import json
 
   from supervisualmimic.toy.train import (
+    PAD_CORNER_DIM,
     XI_HIGH,
     XI_LOW,
     Actor,
     ToyProbe,
     ToyTrainCfg,
     _sample_goal,
+    actor_input,
     build_dynamics,
   )
 
@@ -145,13 +151,16 @@ def main(cfg: WmVideoCfg) -> None:
 
   train_cfg = json.loads((cfg.run / "config.json").read_text())
   dev = cfg.device
-  env_cfg = toy_env_cfg(cfg.num_envs, cfg.p_squeezed)
+  num_envs = 1 if cfg.viewer else cfg.num_envs
+  env_cfg = toy_env_cfg(num_envs, cfg.p_squeezed)
   env_cfg.seed = cfg.seed
-  env = ManagerBasedRlEnv(env_cfg, device=dev, render_mode="rgb_array")
+  env = ManagerBasedRlEnv(
+    env_cfg, device=dev, render_mode=None if cfg.viewer else "rgb_array"
+  )
   rep = ToyBoxRepresentation(dev).to(dev)
   rep.dt = env.step_dt
   rep.substep_coeff = (env.cfg.decimation + 1) / (2 * env.cfg.decimation)
-  probe = ToyProbe(dev)
+  probe = ToyProbe(dev, train_cfg.get("pad_corner_probes", False))
   dynamics = build_dynamics(
     ToyTrainCfg(**{k: v for k, v in train_cfg.items() if k in _SIMPLE_KEYS}),
     rep,
@@ -162,8 +171,28 @@ def main(cfg: WmVideoCfg) -> None:
   dynamics.load_state_dict(
     torch.load(cfg.run / "world_model.pt", map_location=dev)["dynamics"]
   )
-  actor = Actor(rep.rep_state_dim + 1, tuple(train_cfg["actor_hidden_dims"])).to(dev)
+  corners = train_cfg.get("actor_pad_corners", False)
+  actor_dim = rep.rep_state_dim + 1 + (PAD_CORNER_DIM if corners else 0)
+  actor = Actor(actor_dim, tuple(train_cfg["actor_hidden_dims"])).to(dev)
+
+  def actor_obs_of(obs: dict, goal: torch.Tensor) -> torch.Tensor:
+    state = obs["full_state"]
+    rs = rep.represent(state)
+    probes = probe(rep.extract_aux_state(state), rep.joint_pos(rs), obs["sim_context"])
+    return actor_input(rs, goal, probes, corners)
+
   actor.load_state_dict(torch.load(cfg.run / "actor.pt", map_location=dev))
+  if cfg.viewer:
+    from mjlab.viewer import NativeMujocoViewer
+
+    goal = torch.full((1, 1), cfg.goal, device=dev)
+
+    def policy(obs: dict) -> torch.Tensor:
+      return actor(TensorDict({"actor": actor_obs_of(obs, goal)}, batch_size=[1]))
+
+    env.reset()
+    NativeMujocoViewer(env, policy).run()
+    return
   xi_low = torch.tensor(XI_LOW, device=dev)
   xi_high = torch.tensor(XI_HIGH, device=dev)
   ghost = WorldModelGhost(
@@ -176,7 +205,7 @@ def main(cfg: WmVideoCfg) -> None:
   with torch.inference_mode():
     for _ in range(cfg.steps):
       state, xi = obs["full_state"], obs["sim_context"]
-      actor_obs = torch.cat([rep.represent(state), goal], -1)
+      actor_obs = actor_obs_of(obs, goal)
       action = actor(TensorDict({"actor": actor_obs}, batch_size=[cfg.num_envs]))
       predicted = ghost.step(state[:1], action[:1], xi[:1])
       obs, _, terminated, truncated, _ = env.step(action)
