@@ -43,8 +43,10 @@ NUM_ACTIONS = 8
 XI_LOW = (0.08, 0.08, 0.08, 0.2, 0.4, 0.6)
 XI_HIGH = (0.3, 0.3, 0.3, 2.0, 1.0, 1.2)
 """Ranges of the sim context: box sides (3), mass, box-floor and box-pad friction."""
-TABLE = (0.55, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0, 0.6, 0.6, 0.4)
-"""The world's table as a ``terrain.boxes`` box: center, quaternion, full size."""
+TABLE = (0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.01, 0.01, 0.01)
+"""Scene box for ``terrain.boxes`` (center, quaternion, full size): buried, so the
+scene distance is the floor's."""
+# ponytail: a buried box stands in for "no table"; drop the box argument if the table never returns.
 GOAL_RANGE = (0.1, 0.4)
 """Target lift of the box's lowest point above the floor (m)."""
 

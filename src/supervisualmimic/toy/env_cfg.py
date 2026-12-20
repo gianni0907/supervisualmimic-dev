@@ -86,7 +86,7 @@ def _box_spec() -> mujoco.MjSpec:
   spec = mujoco.MjSpec()
   body = spec.worldbody.add_body(name="box")
   body.add_freejoint(name="box")
-  # priority=1: box-floor/table contacts use the box friction; conaffinity=3: pads hit it.
+  # priority=1: box-floor contacts use the box friction; conaffinity=3: pads hit it.
   body.add_geom(
     name="box",
     type=mujoco.mjtGeom.mjGEOM_BOX,
