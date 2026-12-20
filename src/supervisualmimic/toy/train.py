@@ -68,6 +68,9 @@ class ToyTrainCfg:
   actor_hidden_dims: tuple[int, ...] = (512, 256, 128)
   critic_hidden_dims: tuple[int, ...] = (256, 128)
   termination_softness: float = 0.05
+  grad_cap: float = 0.0
+  """Per-trajectory cap on the imagination gradient, in multiples of the batch
+  median, at every step's actions and state (0: off)."""
   log_interval: int = 10
   save_interval: int = 1000
   video_interval: int = 1000
@@ -172,6 +175,26 @@ def lift_reward_terms(
   return terms, lift
 
 
+class _CapRows(torch.autograd.Function):
+  """Identity; the backward scales each row's gradient to at most ``cap`` times the
+  median row norm."""
+
+  @staticmethod
+  def forward(ctx, x: torch.Tensor, cap: float) -> torch.Tensor:
+    ctx.cap = cap
+    return x.view_as(x)
+
+  @staticmethod
+  def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+    norm = grad.norm(dim=-1, keepdim=True)
+    limit = ctx.cap * norm.median()
+    return grad * torch.clamp(limit / (norm + 1e-12), max=1.0), None
+
+
+def cap_rows(x: torch.Tensor, cap: float) -> torch.Tensor:
+  return _CapRows.apply(x, cap) if cap > 0 else x
+
+
 def box_out(aux: torch.Tensor, softness: float) -> torch.Tensor:
   """Soft version of the env's box_out termination."""
   error = torch.maximum(aux[:, :2].abs().max(-1).values, -aux[:, 2] / 0.1)
@@ -190,6 +213,7 @@ class ToyImagination:
     replay_buffer: ReplayBuffer,
     batch_size: int,
     softness: float,
+    grad_cap: float = 0.0,
   ) -> None:
     self.dynamics = dynamics
     self.representation = representation
@@ -199,6 +223,7 @@ class ToyImagination:
     self.num_envs = batch_size
     self.num_actions = NUM_ACTIONS
     self.softness = softness
+    self.grad_cap = grad_cap
     self.max_step_reward = representation.dt * 3.0
 
   def sample_initial_states(self) -> TensorDict:
@@ -217,9 +242,12 @@ class ToyImagination:
     self, actions: torch.Tensor
   ) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:
     feat = self.probes if self.wm_probes else None
+    actions = cap_rows(actions, self.grad_cap)
     self.aux, self.rep_state = self.dynamics(
       self.rep_state, actions, self.aux, self.sim_ctx, feat
     )
+    self.aux = cap_rows(self.aux, self.grad_cap)
+    self.rep_state = cap_rows(self.rep_state, self.grad_cap)
     self._update_probes()
     reward, _ = lift_reward(
       self.rep_state, self.probes, self.goal, self.xi, actions, self.last_actions
@@ -321,6 +349,7 @@ def train(cfg: ToyTrainCfg) -> None:
     buffer,
     cfg.policy.batch_size,
     cfg.termination_softness,
+    cfg.grad_cap,
   )
   actor_dim = rep.rep_state_dim + 1
   actor = Actor(actor_dim, cfg.actor_hidden_dims).to(device)
