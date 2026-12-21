@@ -74,6 +74,8 @@ class ToyTrainCfg:
   """Whether the actor also observes the pad corners' distances to the box (16)."""
   action_rate: float = 0.01
   """Weight of the action-rate penalty."""
+  flush_weight: float = 0.0
+  """Weight of the flush-grasp term: pad faces aligned with box faces while gripping."""
   grad_cap: float = 0.0
   """Per-trajectory cap on the imagination gradient, in multiples of the batch
   median, at every step's actions and state (0: off)."""
@@ -164,12 +166,24 @@ def lift_reward(
   action: torch.Tensor,
   last_action: torch.Tensor,
   action_rate: float = 0.01,
+  flush_weight: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Squeeze-lift reward (doc §9.2) and the lift of the box's lowest point (m)."""
   terms, lift = lift_reward_terms(
-    rep_state, probes, goal, xi, action, last_action, action_rate
+    rep_state, probes, goal, xi, action, last_action, action_rate, flush_weight
   )
   return sum(terms.values()), lift
+
+
+def face_alignment(rep_state: torch.Tensor) -> torch.Tensor:
+  """Per pad (B, 2): |cos| of the angle between the pad face normal and the closest
+  box face normal, from the pad yaws and the box rot6d (columns 0 and 1, interleaved)."""
+  r6 = rep_state[:, 29:35]
+  c0, c1 = r6[:, 0::2], r6[:, 1::2]
+  box_axes = torch.stack([c0, c1, torch.cross(c0, c1, dim=-1)], 1)
+  yaw = rep_state[:, 13:18:4]
+  pad_x = torch.stack([torch.cos(yaw), torch.sin(yaw), torch.zeros_like(yaw)], -1)
+  return (pad_x @ box_axes.transpose(-1, -2)).abs().amax(-1)
 
 
 def lift_reward_terms(
@@ -180,6 +194,7 @@ def lift_reward_terms(
   action: torch.Tensor,
   last_action: torch.Tensor,
   action_rate: float = 0.01,
+  flush_weight: float = 0.0,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
   """Weighted terms of the squeeze-lift reward and the lift of the box's lowest point."""
   g_b = rep_state[:, 1:4]
@@ -197,6 +212,9 @@ def lift_reward_terms(
     "contact": 0.5 * grip,
     "action_rate": -action_rate * (action - last_action).pow(2).sum(-1),
   }
+  if flush_weight > 0:
+    flush = torch.exp(-(1.0 - face_alignment(rep_state)) / 0.03)
+    terms["flush"] = flush_weight * grip * flush[:, 0] * flush[:, 1]
   return terms, lift
 
 
@@ -241,6 +259,7 @@ class ToyImagination:
     grad_cap: float = 0.0,
     actor_pad_corners: bool = False,
     action_rate: float = 0.01,
+    flush_weight: float = 0.0,
   ) -> None:
     self.dynamics = dynamics
     self.representation = representation
@@ -253,7 +272,8 @@ class ToyImagination:
     self.grad_cap = grad_cap
     self.actor_pad_corners = actor_pad_corners
     self.action_rate = action_rate
-    self.max_step_reward = representation.dt * 3.0
+    self.flush_weight = flush_weight
+    self.max_step_reward = representation.dt * (3.0 + flush_weight)
 
   def sample_initial_states(self) -> TensorDict:
     return self.replay_buffer.sample(1, self.num_envs).squeeze(1)
@@ -286,6 +306,7 @@ class ToyImagination:
       actions,
       self.last_actions,
       self.action_rate,
+      self.flush_weight,
     )
     self.last_actions = actions
     term = box_out(self.aux, self.softness)
@@ -388,6 +409,7 @@ def train(cfg: ToyTrainCfg) -> None:
     cfg.grad_cap,
     cfg.actor_pad_corners,
     cfg.action_rate,
+    cfg.flush_weight,
   )
   actor_dim = rep.rep_state_dim + 1 + (PAD_CORNER_DIM if cfg.actor_pad_corners else 0)
   actor = Actor(actor_dim, cfg.actor_hidden_dims).to(device)
@@ -478,6 +500,7 @@ def train(cfg: ToyTrainCfg) -> None:
         action,
         prev_action,
         cfg.action_rate,
+        cfg.flush_weight,
       )
       reward = sum(terms.values())
       alive = (~dones).float()
