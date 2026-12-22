@@ -102,7 +102,9 @@ def render_with_ghost(
   renderer.update(env.sim.data)
   if ghost is not None:
     for size, pos, mat, rgba in ghost_boxes(ghost, half_size):
-      _add_geom(renderer.renderer.scene, mujoco.mjtGeom.mjGEOM_BOX, size, pos, mat, rgba)
+      _add_geom(
+        renderer.renderer.scene, mujoco.mjtGeom.mjGEOM_BOX, size, pos, mat, rgba
+      )
   return renderer.render()
 
 
@@ -139,7 +141,7 @@ def main(cfg: WmVideoCfg) -> None:
     build_dynamics,
   )
 
-  _SIMPLE_KEYS = ("probes", "impulse", "dynamics_hidden_dims")
+  _SIMPLE_KEYS = ("probes", "impulse", "solved_friction", "dynamics_hidden_dims")
 
   train_cfg = json.loads((cfg.run / "config.json").read_text())
   dev = cfg.device

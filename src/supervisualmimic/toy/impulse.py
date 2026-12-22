@@ -89,6 +89,7 @@ class ImpulseDynamics(Dynamics):
     xi_low: torch.Tensor,
     xi_high: torch.Tensor,
     table: torch.Tensor,
+    solved_friction: bool = False,
   ):
     super().__init__(
       representation,
@@ -115,6 +116,10 @@ class ImpulseDynamics(Dynamics):
     self.register_buffer("pad_half", torch.tensor(PAD_HALF_SIZE, device=table.device))
     arm = (MU_Z, PAD_HALF_SIZE[1], PAD_HALF_SIZE[2])
     self.register_buffer("m_arm", torch.tensor(arm, device=table.device))
+    self.register_buffer(
+      "gravity", torch.tensor([0.0, 0.0, -GRAVITY], device=table.device)
+    )
+    self.solved_friction = solved_friction
 
   def forward(
     self,
@@ -160,7 +165,11 @@ class ImpulseDynamics(Dynamics):
     t = params[..., 2:5]
     t = t - (t * n).sum(-1, keepdim=True) * n
     t_norm = torch.sqrt((t * t).sum(-1, keepdim=True) + 1e-8)
-    force = magnitude.unsqueeze(-1) * (n + MU * torch.tanh(t_norm) * t / t_norm)
+    if self.solved_friction:
+      force = self.solved_force(magnitude, n, t, t_norm, xi, aux_state, rep_state)
+      residual = torch.cat([torch.zeros_like(residual[:, :6]), residual[:, 6:]], -1)
+    else:
+      force = magnitude.unsqueeze(-1) * (n + MU * torch.tanh(t_norm) * t / t_norm)
     # Pad moments: pad frame (x along the thin axis) rotated by the pad yaw to world.
     pad_pos, pad_yaw = pad_pose(joint_pos)
     m_loc = magnitude[:, :2, None] * self.m_arm * torch.tanh(params[:, :2, 5:8])
@@ -196,6 +205,32 @@ class ImpulseDynamics(Dynamics):
       aux_state, rep_state, residual + physics, self.dt
     )
     return next_aux, next_rep, prob, force
+
+  def solved_force(self, magnitude, n, t, t_norm, xi, aux_state, rep_state):
+    """Contact forces with pad friction from a no-slip solve capped at mu*N, floor
+    friction learned within each env's cone."""
+    mu = torch.cat(
+      [xi[:, 5:6].expand(-1, 2), xi[:, 4:5].expand(-1, NUM_CONTACTS - 2)], 1
+    )
+    mu = mu.unsqueeze(-1)
+    normal = magnitude.unsqueeze(-1) * n
+    force = normal + magnitude.unsqueeze(-1) * mu * torch.tanh(t_norm) * t / t_norm
+    mass = xi[:, 3:4]
+    v_box = (matrix_from_quat(aux_state[:, 3:7]) @ rep_state[:, 4:7, None]).squeeze(-1)
+    push = force[:, 2:].sum(1) + normal[:, :2].sum(1)
+    v_free = v_box + self.dt * (self.gravity + push / mass)
+    v_pad = torch.stack([rep_state[:, 18:21], rep_state[:, 22:25]], 1)
+    load = magnitude[:, :2]
+    share = load / (load.sum(1, keepdim=True) + 1e-6)
+    need = (
+      share.unsqueeze(-1) * mass.unsqueeze(1) * (v_pad - v_free.unsqueeze(1)) / self.dt
+    )
+    n_pad = n[:, :2]
+    need = need - (need * n_pad).sum(-1, keepdim=True) * n_pad
+    cap = mu[:, :2] * load.unsqueeze(-1)
+    size = torch.sqrt((need * need).sum(-1, keepdim=True) + 1e-8)
+    f_t = need * cap / torch.maximum(size, cap)
+    return torch.cat([normal[:, :2] + f_t, force[:, 2:]], 1)
 
 
 class ImpulseWorldModelLearner(WorldModelLearner):
@@ -241,7 +276,12 @@ class ImpulseWorldModelLearner(WorldModelLearner):
       pred_force = torch.cat(
         [force[..., :2, :], force[..., 2:, :].sum(-2, keepdim=True)], -2
       )
-      loss_force = ((pred_force - true_force) / F0).pow(2).mean()
+      if self.dynamics.solved_friction:
+        w_force = 1.0 + 9.0 * found.unsqueeze(-1)
+        err = ((pred_force - true_force) / F0).pow(2)
+        loss_force = (w_force * err).sum() / w_force.sum()
+      else:
+        loss_force = ((pred_force - true_force) / F0).pow(2).mean()
       loss = (
         loss_state + self.contact_weight * loss_contact + self.force_weight * loss_force
       )

@@ -59,6 +59,8 @@ class ToyTrainCfg:
   """Whether the world model reads the probe features (False: the no-probe variant)."""
   impulse: bool = False
   """World model with TGI-style contact forces (WM-b, ``toy/impulse.py``); needs probes."""
+  solved_friction: bool = False
+  """With ``impulse``: pad friction from a no-slip solve capped at mu*N, no box residual."""
   p_squeezed: float = 0.5
   """Share of episodes that start with the box squeezed between the pads."""
   episode_length_s: float = 10.0
@@ -341,7 +343,9 @@ def build_dynamics(
   )
   if cfg.impulse:
     assert cfg.probes, "the contact-force world model reads the probe features"
-    return ImpulseDynamics(*args, xi_low, xi_high, probe.table).to(xi_low.device)
+    return ImpulseDynamics(*args, xi_low, xi_high, probe.table, cfg.solved_friction).to(
+      xi_low.device
+    )
   return Dynamics(*args).to(xi_low.device)
 
 
