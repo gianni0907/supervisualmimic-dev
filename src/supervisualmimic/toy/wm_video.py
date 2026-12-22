@@ -81,6 +81,19 @@ def _add_geom(scene, geom_type, size, pos, mat, rgba) -> None:
   scene.ngeom += 1
 
 
+def ghost_boxes(ghost: torch.Tensor, half_size: torch.Tensor):
+  """(half size, center, rotation matrix, rgba) of the ghost box and pads."""
+  s = ghost.detach().float().cpu().numpy()
+  mat = np.zeros(9)
+  mujoco.mju_quat2Mat(mat, s[3:7].astype(np.float64))
+  boxes = [(half_size.cpu().numpy() + GHOST_MARGIN, s[:3], mat, GHOST_BOX_RGBA)]
+  pos, yaw = pad_pose(torch.from_numpy(s[7:15]))
+  for p, a in zip(pos.numpy(), yaw.numpy(), strict=True):
+    pad_mat = np.array([np.cos(a), -np.sin(a), 0, np.sin(a), np.cos(a), 0, 0, 0, 1])
+    boxes.append((np.array(PAD_HALF_SIZE) + GHOST_MARGIN, p, pad_mat, GHOST_PAD_RGBA))
+  return boxes
+
+
 def render_with_ghost(
   env: ManagerBasedRlEnv, ghost: torch.Tensor | None, half_size: torch.Tensor
 ) -> np.ndarray:
@@ -88,29 +101,8 @@ def render_with_ghost(
   renderer = env._offline_renderer
   renderer.update(env.sim.data)
   if ghost is not None:
-    s = ghost.detach().float().cpu().numpy()
-    mat = np.zeros(9)
-    mujoco.mju_quat2Mat(mat, s[3:7].astype(np.float64))
-    scene = renderer.renderer.scene
-    _add_geom(
-      scene,
-      mujoco.mjtGeom.mjGEOM_BOX,
-      half_size.cpu().numpy() + GHOST_MARGIN,
-      s[:3],
-      mat,
-      GHOST_BOX_RGBA,
-    )
-    pos, yaw = pad_pose(torch.from_numpy(s[7:15]))
-    for p, a in zip(pos.numpy(), yaw.numpy(), strict=True):
-      pad_mat = np.array([np.cos(a), -np.sin(a), 0, np.sin(a), np.cos(a), 0, 0, 0, 1])
-      _add_geom(
-        scene,
-        mujoco.mjtGeom.mjGEOM_BOX,
-        np.array(PAD_HALF_SIZE) + GHOST_MARGIN,
-        p,
-        pad_mat,
-        GHOST_PAD_RGBA,
-      )
+    for size, pos, mat, rgba in ghost_boxes(ghost, half_size):
+      _add_geom(renderer.renderer.scene, mujoco.mjtGeom.mjGEOM_BOX, size, pos, mat, rgba)
   return renderer.render()
 
 
@@ -127,7 +119,7 @@ class WmVideoCfg:
   seed: int = 0
   device: str = "cuda:0"
   viewer: bool = False
-  """Run the policy in the MuJoCo viewer (one env, no ghosts) instead of a video."""
+  """Run the policy in the MuJoCo viewer (one env, with ghosts) instead of a video."""
   goal: float = 0.25
   """Lift target (m) in the viewer."""
 
@@ -182,23 +174,39 @@ def main(cfg: WmVideoCfg) -> None:
     return actor_input(rs, goal, probes, corners)
 
   actor.load_state_dict(torch.load(cfg.run / "actor.pt", map_location=dev))
-  if cfg.viewer:
-    from mjlab.viewer import NativeMujocoViewer
-
-    goal = torch.full((1, 1), cfg.goal, device=dev)
-
-    def policy(obs: dict) -> torch.Tensor:
-      return actor(TensorDict({"actor": actor_obs_of(obs, goal)}, batch_size=[1]))
-
-    env.reset()
-    NativeMujocoViewer(env, policy).run()
-    return
   xi_low = torch.tensor(XI_LOW, device=dev)
   xi_high = torch.tensor(XI_HIGH, device=dev)
   ghost = WorldModelGhost(
     dynamics, rep, probe, train_cfg["probes"], xi_low, xi_high, cfg.horizon
   )
+  if cfg.viewer:
+    from mjlab.viewer import NativeMujocoViewer
 
+    goal = torch.full((1, 1), cfg.goal, device=dev)
+    shown: dict = {}
+
+    def policy(obs: dict) -> torch.Tensor:
+      action = actor(TensorDict({"actor": actor_obs_of(obs, goal)}, batch_size=[1]))
+      xi = obs["sim_context"]
+      shown["ghost"] = ghost.step(obs["full_state"], action, xi)
+      shown["half"] = 0.5 * xi[0, :3]
+      return action
+
+    def reset(dones: torch.Tensor | None = None) -> None:
+      if dones is None or bool(dones[0]):
+        ghost.k = 0
+        shown.pop("ghost", None)
+
+    def draw_ghost(visualizer) -> None:
+      if "ghost" in shown:
+        for size, pos, mat, rgba in ghost_boxes(shown["ghost"], shown["half"]):
+          visualizer.add_box(pos, size, mat, rgba)
+
+    policy.reset = reset
+    env.update_visualizers = draw_ghost
+    env.reset()
+    NativeMujocoViewer(env, policy).run()
+    return
   obs, _ = env.reset()
   goal = _sample_goal(cfg.num_envs, dev)
   frames = []
