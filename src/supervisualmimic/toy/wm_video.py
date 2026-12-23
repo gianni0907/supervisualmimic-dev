@@ -18,6 +18,15 @@ from supervisualmimic.toy.representation import ToyBoxRepresentation
 GHOST_BOX_RGBA = (0.1, 0.9, 0.3, 0.2)
 GHOST_PAD_RGBA = (1.0, 0.9, 0.1, 0.45)
 GHOST_MARGIN = 0.003
+GOAL_RGBA = (1.0, 0.1, 0.1, 0.35)
+GOAL_HALF_SIZE = (0.12, 0.12, 0.0005)
+
+
+def goal_box(box_xy: torch.Tensor, goal: float):
+  """(half size, center, rotation matrix, rgba) of a thin square at the lift goal
+  height, under the box: the box's lowest point should sit on it."""
+  pos = np.array([*box_xy.detach().float().cpu().tolist(), goal])
+  return np.array(GOAL_HALF_SIZE), pos, np.eye(3).flatten(), GOAL_RGBA
 
 
 class WorldModelGhost:
@@ -95,13 +104,19 @@ def ghost_boxes(ghost: torch.Tensor, half_size: torch.Tensor):
 
 
 def render_with_ghost(
-  env: ManagerBasedRlEnv, ghost: torch.Tensor | None, half_size: torch.Tensor
+  env: ManagerBasedRlEnv,
+  ghost: torch.Tensor | None,
+  half_size: torch.Tensor,
+  goal: tuple | None = None,
 ) -> np.ndarray:
-  """Render env 0 with the ghost full state (box pose, pad poses) overlaid."""
+  """Render env 0 with the ghost full state (box pose, pad poses) and the goal overlaid."""
   renderer = env._offline_renderer
   renderer.update(env.sim.data)
-  if ghost is not None:
-    for size, pos, mat, rgba in ghost_boxes(ghost, half_size):
+  boxes = [] if ghost is None else ghost_boxes(ghost, half_size)
+  if goal is not None:
+    boxes.append(goal)
+  if boxes:
+    for size, pos, mat, rgba in boxes:
       _add_geom(
         renderer.renderer.scene, mujoco.mjtGeom.mjGEOM_BOX, size, pos, mat, rgba
       )
@@ -192,6 +207,7 @@ def main(cfg: WmVideoCfg) -> None:
       xi = obs["sim_context"]
       shown["ghost"] = ghost.step(obs["full_state"], action, xi)
       shown["half"] = 0.5 * xi[0, :3]
+      shown["goal"] = goal_box(obs["full_state"][0, :2], cfg.goal)
       return action
 
     def reset(dones: torch.Tensor | None = None) -> None:
@@ -200,9 +216,9 @@ def main(cfg: WmVideoCfg) -> None:
         shown.pop("ghost", None)
 
     def draw_ghost(visualizer) -> None:
-      if "ghost" in shown:
-        for size, pos, mat, rgba in ghost_boxes(shown["ghost"], shown["half"]):
-          visualizer.add_box(pos, size, mat, rgba)
+      boxes = ghost_boxes(shown["ghost"], shown["half"]) if "ghost" in shown else []
+      for size, pos, mat, rgba in boxes + ([shown["goal"]] if "goal" in shown else []):
+        visualizer.add_box(pos, size, mat, rgba)
 
     policy.reset = reset
     env.update_visualizers = draw_ghost
@@ -225,7 +241,12 @@ def main(cfg: WmVideoCfg) -> None:
       else:
         ghost.record_error(predicted, obs["full_state"][:1])
       frames.append(
-        render_with_ghost(env, None if done else predicted, 0.5 * xi[0, :3])
+        render_with_ghost(
+          env,
+          None if done else predicted,
+          0.5 * xi[0, :3],
+          goal_box(state[0, :2], float(goal[0, 0])),
+        )
       )
       goal = torch.where(
         (terminated | truncated)[:, None], _sample_goal(cfg.num_envs, dev), goal
