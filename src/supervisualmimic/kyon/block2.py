@@ -14,9 +14,11 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 from mjlab.utils.lab_api.math import (
+  axis_angle_from_quat,
   matrix_from_quat,
   quat_apply_inverse,
   quat_conjugate,
+  quat_from_angle_axis,
   quat_mul,
   yaw_quat,
 )
@@ -69,6 +71,22 @@ class Block2Actor(nn.Module):
     goal = (obs[:, n:] - self.goal_mean) / self.goal_std
     z = torch.tanh(self.encoder(torch.cat([goal, history[:, -1]], -1)))
     return self.decoder(torch.cat([z, history.flatten(1)], -1))
+
+
+def follow(wp, wq, gp, gq, t: torch.Tensor, lin: float, ang: float):
+  """Poses (..., 3/4) moved toward the goals at most ``lin`` m/s and ``ang`` rad/s, for
+  each time in ``t``: (len(t), ..., 3/4). Straight segment, rotation about one axis."""
+  t = t.view(-1, *([1] * wp.dim()))
+  dp = gp - wp
+  pos = wp + dp * (lin * t / dp.norm(dim=-1, keepdim=True).clamp(min=1e-9)).clamp(
+    max=1.0
+  )
+  aa = axis_angle_from_quat(quat_mul(gq, quat_conjugate(wq)))
+  a = aa.norm(dim=-1, keepdim=True)
+  step = (a * (ang * t / a.clamp(min=1e-9)).clamp(max=1.0)).squeeze(-1)
+  axis = (aa / a.clamp(min=1e-9)).expand(*step.shape, 3).contiguous()
+  rot = quat_from_angle_axis(step, axis)
+  return pos, quat_mul(rot, wq.expand(*step.shape, 4).contiguous())
 
 
 def goal_window(

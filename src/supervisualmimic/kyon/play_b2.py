@@ -18,17 +18,15 @@ import torch
 import tyro
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.utils.lab_api.math import (
-  axis_angle_from_quat,
   matrix_from_quat,
   quat_apply,
   quat_conjugate,
-  quat_from_angle_axis,
   quat_from_euler_xyz,
   quat_mul,
   yaw_quat,
 )
 
-from supervisualmimic.kyon.block2 import GOAL_DT, NUM_GOAL_FRAMES, Block2
+from supervisualmimic.kyon.block2 import GOAL_DT, NUM_GOAL_FRAMES, Block2, follow
 from supervisualmimic.kyon.env_cfg import kyon_env_cfg
 from supervisualmimic.kyon.robot import NOMINAL_POSTURE
 
@@ -93,22 +91,6 @@ class PlayB2Cfg:
   ang_speed: float = 1.5
   """Waypoint angular speed cap (rad/s)."""
   device: str = "cuda:0"
-
-
-def follow(wp, wq, gp, gq, t: torch.Tensor, speed: float, ang_speed: float):
-  """Waypoint (2, 3/4) moved toward the goal (2, 3/4) for durations t (T,) at the
-  speed caps: positions and quaternions (T, 2, 3/4)."""
-  d = gp - wp
-  dist = d.norm(dim=-1, keepdim=True)
-  step = torch.minimum(dist, speed * t[:, None, None])
-  pos = wp + step * d / dist.clamp(min=1e-9)
-  rel = axis_angle_from_quat(quat_mul(gq, quat_conjugate(wq)))
-  angle = rel.norm(dim=-1, keepdim=True)
-  turn = torch.minimum(angle, ang_speed * t[:, None, None])
-  axis = rel / angle.clamp(min=1e-9)
-  dq = quat_from_angle_axis(turn[..., 0], axis.expand_as(pos).contiguous())
-  quat = quat_mul(dq, wq.expand(len(t), 2, 4).contiguous())
-  return pos, quat
 
 
 def scripted_goal(t: float, home_p, home_q):
