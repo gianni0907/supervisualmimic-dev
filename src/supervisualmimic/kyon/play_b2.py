@@ -32,8 +32,10 @@ from supervisualmimic.kyon.block2 import GOAL_DT, NUM_GOAL_FRAMES, Block2
 from supervisualmimic.kyon.env_cfg import kyon_env_cfg
 from supervisualmimic.kyon.robot import NOMINAL_POSTURE
 
-DEFAULT_BUNDLE = (
-  Path.home() / "isaac_ws/supermimic/out/deploy/b2_ee_forces_dr/policy.onnx"
+DEFAULT_CHECKPOINT = (
+  Path.home()
+  / "isaac_ws/supermimic/out/logs"
+  / "2026-12-14_01-20-48_pilot_2048_ee_pose_tracking_ee_forces_dr/model_49999.pt"
 )
 PERIOD = 14.0
 HAND_KEYS = ("x", "y", "z", "roll", "pitch", "yaw")
@@ -80,8 +82,8 @@ KEY_HELP = (
 
 @dataclass
 class PlayB2Cfg:
-  onnx: Path = DEFAULT_BUNDLE
-  """Block 2's exported policy."""
+  checkpoint: Path = DEFAULT_CHECKPOINT
+  """Block 2's training checkpoint."""
   scripted: bool = False
   """Fixed goal loop instead of the control window."""
   walk: bool = False
@@ -243,7 +245,7 @@ def main(cfg: PlayB2Cfg) -> None:
   env = ManagerBasedRlEnv(kyon_env_cfg(1, episode_length_s=1e6), device=dev)
   obs, _ = env.reset()
   base = env.action_manager.get_term("base")
-  b2 = Block2(str(cfg.onnx), 1, dev)
+  b2 = Block2(str(cfg.checkpoint), 1, dev)
   pose = base.pose()[0]
   hands = obs["state"][0, 20:].view(2, 7)
   heading = yaw_quat(pose[3:])[None].expand(2, 4).contiguous()

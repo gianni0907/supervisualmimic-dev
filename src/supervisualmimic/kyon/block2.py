@@ -1,4 +1,4 @@
-"""Frozen block 2 (SuperMimic EE pose tracker) from its deploy bundle (``policy.onnx``).
+"""Frozen block 2 (SuperMimic EE pose tracker): its actor rebuilt in torch from the checkpoint.
 
 Observation (306): 3 frames (oldest first) of each sensor term, term-major, then the goal
 window. Sensor terms per frame (42): projected gravity (3), pelvis angular velocity (3),
@@ -11,9 +11,8 @@ pelvis yaw, origin at the pelvis); frames 0.1 s apart.
 
 from __future__ import annotations
 
-import numpy as np
-import onnxruntime as ort
 import torch
+import torch.nn as nn
 from mjlab.utils.lab_api.math import (
   matrix_from_quat,
   quat_apply_inverse,
@@ -28,6 +27,48 @@ HISTORY = 3
 NUM_GOAL_FRAMES = 10
 GOAL_DT = 0.1
 SENSOR_WIDTHS = (3, 3, 10, 10, 10, 3, 3)
+HIDDEN = (2048, 1024, 512, 256)
+LATENT = 32
+NORM_EPS = 1e-2
+
+
+def _mlp(dims: tuple[int, ...]) -> nn.Sequential:
+  layers: list[nn.Module] = []
+  for a, b in zip(dims[:-2], dims[1:-1], strict=True):
+    layers += [nn.Linear(a, b), nn.LayerNorm(b), nn.GELU()]
+  return nn.Sequential(*layers, nn.Linear(dims[-2], dims[-1]))
+
+
+class Block2Actor(nn.Module):
+  """EE encoder + decoder of block 2's ``MultiEncoderAE``: observation (N, 306) to
+  action (N, 10). Frozen; gradients flow to the input."""
+
+  def __init__(self, checkpoint: str):
+    super().__init__()
+    frame = sum(SENSOR_WIDTHS)
+    goal = 2 * NUM_GOAL_FRAMES * 9
+    self.encoder = _mlp((goal + frame, *HIDDEN, LATENT))
+    self.decoder = _mlp((LATENT + HISTORY * frame, *HIDDEN, 10))
+    sd = torch.load(checkpoint, map_location="cpu", weights_only=False)["actor"]
+    for name, prefix in (("encoder", "encoders.ee."), ("decoder", "decoder.")):
+      getattr(self, name).load_state_dict(
+        {k[len(prefix) :]: v for k, v in sd.items() if k.startswith(prefix)}
+      )
+    for name, key in (("obs", "obs_normalizer"), ("goal", "goal_normalizers.ee")):
+      self.register_buffer(f"{name}_mean", sd[f"{key}._mean"])
+      self.register_buffer(f"{name}_std", sd[f"{key}._std"] + NORM_EPS)
+    self.requires_grad_(False)
+
+  def forward(self, obs: torch.Tensor) -> torch.Tensor:
+    n = HISTORY * sum(SENSOR_WIDTHS)
+    terms = obs[:, :n].split([HISTORY * w for w in SENSOR_WIDTHS], -1)
+    history = torch.cat(
+      [t.view(-1, HISTORY, t.shape[-1] // HISTORY) for t in terms], -1
+    )
+    history = (history - self.obs_mean) / self.obs_std
+    goal = (obs[:, n:] - self.goal_mean) / self.goal_std
+    z = torch.tanh(self.encoder(torch.cat([goal, history[:, -1]], -1)))
+    return self.decoder(torch.cat([z, history.flatten(1)], -1))
 
 
 def goal_window(
@@ -49,9 +90,8 @@ def goal_window(
 class Block2:
   """Block 2's observation history and policy; ``act`` returns its raw action (N, 10)."""
 
-  def __init__(self, onnx_path: str, num_envs: int, device: str):
-    self.session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
-    self.input_name = self.session.get_inputs()[0].name
+  def __init__(self, checkpoint: str, num_envs: int, device: str):
+    self.actor = Block2Actor(checkpoint).to(device).eval()
     self.device = device
     self.default = torch.tensor([DEFAULT_ARM_POS[j] for j in ARM_JOINTS], device=device)
     self.history = torch.zeros(num_envs, HISTORY, sum(SENSOR_WIDTHS), device=device)
@@ -99,8 +139,5 @@ class Block2:
     self.fresh[:] = False
     terms = self.history.split(list(SENSOR_WIDTHS), -1)
     obs = torch.cat([t.flatten(1) for t in terms] + [goal], -1)
-    # ponytail: the bundle has batch size 1, one call per env; a torch actor for many envs.
-    rows = obs.cpu().numpy().astype(np.float32)
-    out = [self.session.run(None, {self.input_name: r[None]})[0] for r in rows]
-    self.last_action = torch.from_numpy(np.concatenate(out)).to(self.device)
+    self.last_action = self.actor(obs)
     return self.last_action
