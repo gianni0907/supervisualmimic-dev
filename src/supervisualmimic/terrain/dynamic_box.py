@@ -143,9 +143,34 @@ def toy_probes(
   Normals stay in the world frame."""
   # ponytail: world frame = fixed workspace frame; rotate normals here for the T3 frame.
   num = pad_pos.shape[0]
+  return body_box_probes(
+    pad_pos,
+    yaw_quat(pad_yaw),
+    pad_half.expand(num, 2, 3),
+    box_pos,
+    box_quat,
+    half_size,
+    table,
+    reach,
+    pad_corners,
+  )
+
+
+def body_box_probes(
+  pad_pos: torch.Tensor,
+  pad_quat: torch.Tensor,
+  pad_half_t: torch.Tensor,
+  box_pos: torch.Tensor,
+  box_quat: torch.Tensor,
+  half_size: torch.Tensor,
+  table: torch.Tensor,
+  reach: float = 0.25,
+  pad_corners: bool = True,
+) -> torch.Tensor:
+  """``toy_probes`` for two box-shaped bodies of any orientation: ``pad_quat``
+  (B, 2, 4), ``pad_half_t`` (B, 2, 3)."""
+  num = pad_pos.shape[0]
   table = table.expand(num, -1)
-  pad_quat = yaw_quat(pad_yaw)
-  pad_half_t = pad_half.expand(num, 2, 3)
   d_pb, n_pb, _ = pad_box_distance(
     pad_pos, pad_quat, pad_half_t, box_pos, box_quat, half_size
   )

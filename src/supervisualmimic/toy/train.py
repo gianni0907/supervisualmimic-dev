@@ -145,11 +145,13 @@ class ToyProbe(nn.Module):
 class Actor(nn.Module):
   """Normalized MLP from ``obs["actor"]`` to actions in [-1, 1]."""
 
-  def __init__(self, obs_dim: int, hidden_dims: tuple[int, ...]) -> None:
+  def __init__(
+    self, obs_dim: int, hidden_dims: tuple[int, ...], num_actions: int = NUM_ACTIONS
+  ) -> None:
     super().__init__()
     self.norm = _CudaGraphNormalization(obs_dim)
     self.norm.eval()
-    self.mlp = build_mlp(obs_dim, hidden_dims, NUM_ACTIONS)
+    self.mlp = build_mlp(obs_dim, hidden_dims, num_actions)
 
   def forward(self, obs: TensorDict) -> torch.Tensor:
     return torch.tanh(self.mlp(self.norm(obs["actor"])))
@@ -197,8 +199,11 @@ def lift_reward_terms(
   last_action: torch.Tensor,
   action_rate: float = 0.01,
   flush_weight: float = 0.0,
+  alignment: torch.Tensor | None = None,
+  tight_weight: float = 0.0,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-  """Weighted terms of the squeeze-lift reward and the lift of the box's lowest point."""
+  """Weighted terms of the squeeze-lift reward and the lift of the box's lowest point.
+  ``alignment`` (B, 2): each gripper's face alignment, default from the pad yaws."""
   g_b = rep_state[:, 1:4]
   lift = rep_state[:, 0] - (g_b.abs() * 0.5 * xi[:, :3]).sum(-1)
   pad_box = 0.25 * probes[:, 0:2]
@@ -214,8 +219,12 @@ def lift_reward_terms(
     "contact": 0.5 * grip,
     "action_rate": -action_rate * (action - last_action).pow(2).sum(-1),
   }
+  if tight_weight > 0:
+    terms["lift_tight"] = tight_weight * grip * torch.exp(-error_sq / 0.015**2)
   if flush_weight > 0:
-    flush = torch.exp(-(1.0 - face_alignment(rep_state)) / 0.03)
+    if alignment is None:
+      alignment = face_alignment(rep_state)
+    flush = torch.exp(-(1.0 - alignment) / 0.03)
     terms["flush"] = flush_weight * grip * flush[:, 0] * flush[:, 1]
   return terms, lift
 

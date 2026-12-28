@@ -15,7 +15,12 @@ from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationT
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.scene import SceneCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
-from mjlab.utils.lab_api.math import quat_from_euler_xyz, quat_mul
+from mjlab.utils.lab_api.math import (
+  axis_angle_from_quat,
+  quat_conjugate,
+  quat_from_euler_xyz,
+  quat_mul,
+)
 from mjlab.viewer import ViewerConfig
 
 from supervisualmimic.kyon.robot import (
@@ -79,15 +84,23 @@ class KinematicBaseActionCfg(ActionTermCfg):
 
 class KinematicBaseAction(ActionTerm):
   """Pelvis moved kinematically by block 1's command: velocity (vx, vy in the heading
-  frame, yaw rate) integrated every physics step, posture (roll, pitch, height) set."""
+  frame, yaw rate) integrated every physics step, posture (roll, pitch, height)
+  reached linearly over the policy step's physics steps. ``lin_vel_w`` and
+  ``ang_vel_w`` hold the pelvis twist of the last physics step (MuJoCo gives the mocap
+  body none)."""
 
   def __init__(self, cfg: ActionTermCfg, env: ManagerBasedRlEnv):
     super().__init__(cfg, env)
-    n = self.num_envs
-    self._raw = torch.zeros(n, 6, device=self.device)
-    self._raw[:, 3:] = torch.tensor(NOMINAL_POSTURE, device=self.device)
-    self.xy = torch.zeros(n, 2, device=self.device)
-    self.yaw = torch.zeros(n, device=self.device)
+    n, dev = self.num_envs, self.device
+    self._raw = torch.zeros(n, 6, device=dev)
+    self._raw[:, 3:] = torch.tensor(NOMINAL_POSTURE, device=dev)
+    self.xy = torch.zeros(n, 2, device=dev)
+    self.yaw = torch.zeros(n, device=dev)
+    self.posture = self._raw[:, 3:].clone()
+    self._posture_from = self.posture.clone()
+    self._substep = 0
+    self.lin_vel_w = torch.zeros(n, 3, device=dev)
+    self.ang_vel_w = torch.zeros(n, 3, device=dev)
 
   @property
   def action_dim(self) -> int:
@@ -109,19 +122,29 @@ class KinematicBaseAction(ActionTerm):
     """Pelvis pose (N, 7): position, quaternion wxyz (yaw, then pitch, then roll)."""
     zero = torch.zeros_like(self.yaw)
     q_yaw = quat_from_euler_xyz(zero, zero, self.yaw)
-    q_tilt = quat_from_euler_xyz(self._raw[:, 3], self._raw[:, 4], zero)
-    return torch.cat([self.xy, self._raw[:, 5:6], quat_mul(q_yaw, q_tilt)], -1)
+    q_tilt = quat_from_euler_xyz(self.posture[:, 0], self.posture[:, 1], zero)
+    return torch.cat([self.xy, self.posture[:, 2:3], quat_mul(q_yaw, q_tilt)], -1)
 
   def process_actions(self, actions: torch.Tensor) -> None:
     self._raw[:] = actions
+    self._posture_from = self.posture.clone()
+    self._substep = 0
 
   def apply_actions(self) -> None:
     dt = self._env.physics_dt
+    before = self.pose()
     c, s = torch.cos(self.yaw), torch.sin(self.yaw)
     vx, vy = self._raw[:, 0], self._raw[:, 1]
     self.xy += dt * torch.stack([c * vx - s * vy, s * vx + c * vy], -1)
     self.yaw += dt * self._raw[:, 2]
-    self._entity.write_mocap_pose_to_sim(self.pose())
+    self._substep += 1
+    frac = min(self._substep / self._env.cfg.decimation, 1.0)
+    self.posture = self._posture_from + frac * (self._raw[:, 3:] - self._posture_from)
+    after = self.pose()
+    self.lin_vel_w = (after[:, :3] - before[:, :3]) / dt
+    turn = quat_mul(after[:, 3:], quat_conjugate(before[:, 3:]))
+    self.ang_vel_w = axis_angle_from_quat(turn) / dt
+    self._entity.write_mocap_pose_to_sim(after)
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     ids = slice(None) if env_ids is None else env_ids
@@ -129,6 +152,10 @@ class KinematicBaseAction(ActionTerm):
     self.yaw[ids] = 0.0
     self._raw[ids, :3] = 0.0
     self._raw[ids, 3:] = torch.tensor(NOMINAL_POSTURE, device=self.device)
+    self.posture[ids] = self._raw[ids, 3:]
+    self._posture_from[ids] = self._raw[ids, 3:]
+    self.lin_vel_w[ids] = 0.0
+    self.ang_vel_w[ids] = 0.0
     self._entity.write_mocap_pose_to_sim(self.pose()[ids], env_ids)
 
 
