@@ -7,7 +7,7 @@ the actor-critic on rollouts it imagines. The actor sees the rep state (box, han
 block 3's command state, episode time) and the goal (box start raised by the lift) in
 the task frame; no arm joints. Reward: ``kyon/rewards.py``.
 
-  uv run python -m supervisualmimic.kyon.train --num-envs 4096
+  docker/run.sh uv run python -m supervisualmimic.kyon.train --checkpoint logs/block2/model_49999.pt
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ from supervisualmimic.toy.train import (
 
 @dataclass
 class KyonTrainCfg:
-  num_envs: int = 4096
+  num_envs: int = 2048
   max_iterations: int = 20_000
   checkpoint: Path = DEFAULT_CHECKPOINT
   """Block 2's training checkpoint."""
@@ -70,14 +70,14 @@ class KyonTrainCfg:
   """Hand friction from a no-slip solve capped at mu*N (the middle-ground model)."""
   episode_length_s: float = 10.0
   buffer_size: int = 1000
-  replay_ratio: int = 16
+  replay_ratio: int = 32
   dynamics_hidden_dims: tuple[int, ...] = (2048, 2048, 2048)
   actor_hidden_dims: tuple[int, ...] = (512, 256, 128)
   critic_hidden_dims: tuple[int, ...] = (256, 128)
   termination_softness: float = 0.05
   lift_range: tuple[float, float] = (0.10, 0.40)
   """Goal height above the box's start, sampled per episode (m)."""
-  warm_fraction: float = 0.3
+  warm_fraction: float = 0.5
   """Share of episodes whose first warm_until_s seconds run the scripted grasp."""
   warm_until_s: float = 4.0
   """Scripted grasp time when block 3 takes over: hands squeezing, before the lift."""
@@ -101,7 +101,7 @@ class KyonTrainCfg:
     )
   )
   policy: ActorCriticPolicyLearnerCfg = field(
-    default_factory=ActorCriticPolicyLearnerCfg
+    default_factory=lambda: ActorCriticPolicyLearnerCfg(batch_size=2048)
   )
 
 
@@ -161,13 +161,12 @@ class KyonImagination:
     term = box_far_soft(self.aux, self.cfg.termination_softness)
     terms = lift_reward_terms(
       self.aux,
-      self.rep_state[:, 4:7],
+      self.probes,
       self.goal,
       self.xi,
       actions,
       self.last_actions,
       term,
-      self.cfg.episode_length_s,
     )
     self.last_actions = actions
     return self._obs(), sum(terms.values()) * self.representation.dt, term, {}
@@ -318,13 +317,12 @@ def train(cfg: KyonTrainCfg) -> None:
       next_aux = rep.extract_aux_state(next_state)
       terms = lift_reward_terms(
         next_aux,
-        rep.represent(next_state)[:, 4:7],
+        probe(next_aux, None, xi),
         goal,
         xi,
         action,
         prev_action,
         (terminated & ~truncated).float(),
-        cfg.episode_length_s,
       )
       height_error = (next_aux[:, 2] - goal[:, 2]).abs()
       reward = sum(terms.values())
