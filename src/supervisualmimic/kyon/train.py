@@ -79,9 +79,10 @@ class KyonTrainCfg:
   lift_range: tuple[float, float] = (0.10, 0.40)
   """Goal height above the box's start, sampled per episode (m)."""
   warm_fraction: float = 0.5
-  """Share of episodes whose first warm_until_s seconds run the scripted grasp."""
-  warm_until_s: float = 4.0
-  """Scripted grasp time when block 3 takes over: hands squeezing, before the lift."""
+  """Share of episodes that start with the scripted grasp."""
+  warm_until_s: tuple[float, float] = (3.5, 7.0)
+  """Range of the per-episode handoff time from the scripted grasp to block 3 (s):
+  squeeze at 3 s, lift from 4.5 s to 5.5 s, then hold."""
   noise_start: float = 0.3
   noise_end: float = 0.05
   noise_decay_fraction: float = 0.6
@@ -281,6 +282,8 @@ def train(cfg: KyonTrainCfg) -> None:
 
   goal = sample_goal(obs["full_state"], cfg)
   warm = torch.rand(cfg.num_envs, device=device) < cfg.warm_fraction
+  lo_s, hi_s = cfg.warm_until_s
+  handoff = lo_s + (hi_s - lo_s) * torch.rand(cfg.num_envs, device=device)
   sums: dict[str, float] = {}
   logs: dict[str, torch.Tensor] = {}
   start = time.time()
@@ -300,7 +303,7 @@ def train(cfg: KyonTrainCfg) -> None:
       mean = actor(TensorDict({"actor": actor_obs}, batch_size=[cfg.num_envs]))
       action = learner.explore(mean)
       t = env.episode_length_buf.float() * env.step_dt
-      scripted = warm & (t < cfg.warm_until_s)
+      scripted = warm & (t < handoff)
       action = torch.where(scripted[:, None], scripted_action(driver, env, t), action)
       action = action.clamp(-1.0, 1.0)
       prev_action = last_action.clone()
@@ -367,6 +370,8 @@ def train(cfg: KyonTrainCfg) -> None:
       goal = torch.where(dones[:, None], sample_goal(obs["full_state"], cfg), goal)
       new_warm = torch.rand_like(goal[:, 0]) < cfg.warm_fraction
       warm = torch.where(dones, new_warm, warm)
+      new_handoff = lo_s + (hi_s - lo_s) * torch.rand_like(handoff)
+      handoff = torch.where(dones, new_handoff, handoff)
       done_ids = dones.nonzero().squeeze(-1)
       if len(done_ids) > 0:
         driver.reset(done_ids)
