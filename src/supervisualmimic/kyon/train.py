@@ -56,6 +56,7 @@ from supervisualmimic.toy.train import (
   XI_LOW,
   Actor,
   _as_terrain_ids,
+  _log_video,
   cap_rows,
 )
 
@@ -89,6 +90,9 @@ class KyonTrainCfg:
   grad_cap: float = 0.0
   log_interval: int = 10
   save_interval: int = 1000
+  video_interval: int = 1000
+  """Iterations between videos of env 0 (0: no videos)."""
+  video_steps: int = 500
   wandb_project: str = "supervisualmimic-kyon"
   run_name: str | None = None
   device: str = "cuda:0"
@@ -193,7 +197,9 @@ def _init_wandb(cfg: KyonTrainCfg, log_dir: Path) -> None:
 def train(cfg: KyonTrainCfg) -> None:
   device = cfg.device
   env = ManagerBasedRlEnv(
-    box_env_cfg(cfg.num_envs, cfg.episode_length_s), device=device
+    box_env_cfg(cfg.num_envs, cfg.episode_length_s),
+    device=device,
+    render_mode="rgb_array" if cfg.video_interval > 0 else None,
   )
   obs, _ = env.reset()
   driver = Block3Driver(env, str(cfg.checkpoint))
@@ -279,7 +285,10 @@ def train(cfg: KyonTrainCfg) -> None:
   logs: dict[str, torch.Tensor] = {}
   start = time.time()
 
+  frames: list | None = None
   for it in range(cfg.max_iterations):
+    if cfg.video_interval > 0 and it % cfg.video_interval == 0 and frames is None:
+      frames = []
     learner.cfg.noise = noise_at(cfg, it)
     with torch.inference_mode():
       state = full(obs)
@@ -296,6 +305,8 @@ def train(cfg: KyonTrainCfg) -> None:
       action = action.clamp(-1.0, 1.0)
       prev_action = last_action.clone()
       obs, _, terminated, truncated, _ = env.step(driver(action))
+      if frames is not None:
+        frames.append(env.render())
       dones = terminated | truncated
       buffer.insert(
         TensorDict(
@@ -404,6 +415,9 @@ def train(cfg: KyonTrainCfg) -> None:
       if episodes["count"] > 0:
         episodes = dict.fromkeys(episodes, 0.0)
       start = time.time()
+    if frames is not None and len(frames) >= cfg.video_steps:
+      _log_video(frames, log_dir / f"video_{it:06d}.mp4", round(1.0 / env.step_dt), it)
+      frames = None
     if it % cfg.save_interval == 0 or it == cfg.max_iterations - 1:
       torch.save({"dynamics": dynamics.state_dict()}, log_dir / "world_model.pt")
       torch.save(actor.state_dict(), log_dir / "actor.pt")
