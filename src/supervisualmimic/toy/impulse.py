@@ -90,6 +90,7 @@ class ImpulseDynamics(Dynamics):
     xi_high: torch.Tensor,
     table: torch.Tensor,
     solved_friction: bool = False,
+    detach_torque: bool = False,
   ):
     super().__init__(
       representation,
@@ -120,6 +121,7 @@ class ImpulseDynamics(Dynamics):
       "gravity", torch.tensor([0.0, 0.0, -GRAVITY], device=table.device)
     )
     self.solved_friction = solved_friction
+    self.detach_torque = detach_torque
 
   def forward(
     self,
@@ -192,7 +194,10 @@ class ImpulseDynamics(Dynamics):
     torque = torque + moment.sum(1)
     dv = (rot_t @ force.sum(1).unsqueeze(-1)).squeeze(-1) * self.dt / mass
     dv = dv + GRAVITY * self.dt * rep_state[:, 1:4]
-    dw = (rot_t @ torque.unsqueeze(-1)).squeeze(-1) * self.dt / inertia
+    torque = (rot_t @ torque.unsqueeze(-1)).squeeze(-1)
+    if self.detach_torque and not self.training:
+      torque = torque.detach()
+    dw = torque * self.dt / inertia
     # Pads: their reaction wrench (force, moment about the yaw axis) through learned B.
     reaction = -force[:, :2]
     yaw_moment = torch.cross(x[:, :2] - pad_pos, reaction, dim=-1)[..., 2:3]

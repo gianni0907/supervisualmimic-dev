@@ -73,3 +73,26 @@ def test_pad_moment_turns_box():
     next_aux, next_rep, _, _ = _step(rep, probe, dyn, state, xi)
     yaw_rate.append(rep.reconstruct_full_state(next_aux, next_rep)[0, 20])
   assert yaw_rate[1] > yaw_rate[0] + 0.1
+
+
+def test_detach_torque_only_cuts_the_gradient_in_eval_mode():
+  rep, probe, dyn = _setup()
+  torch.nn.init.normal_(dyn.mlp[-1].weight, std=0.1)
+  state, xi = _state(box_z=0.1, pad1_x=-0.1 + 0.1 + 0.01)
+
+  def run(detach: bool, training: bool):
+    dyn.detach_torque = detach
+    dyn.train(training)
+    _, next_rep, _, _ = _step(rep, probe, dyn, state, xi)
+    spin = next_rep[0, 7:10].sum()
+    contact_bias = torch.autograd.grad(spin, dyn.mlp[-1].bias)[0]
+    return next_rep.detach(), contact_bias[dyn.prediction_dim :]
+
+  for training in (True, False):
+    full, cut = run(False, training), run(True, training)
+    assert torch.equal(full[0], cut[0])
+    assert full[1].abs().max() > 0
+    if training:
+      assert torch.equal(full[1], cut[1])
+    else:
+      assert cut[1].abs().max() == 0
