@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 from mjlab.utils.lab_api.math import matrix_from_quat
 from tensordict import TensorDict
+from torch.utils.checkpoint import checkpoint
 
 from supervisualmimic.learners.learner_utils import _optimize_step
 from supervisualmimic.learners.wm_learner import WorldModelLearner
@@ -91,6 +92,7 @@ class ImpulseDynamics(Dynamics):
     table: torch.Tensor,
     solved_friction: bool = False,
     detach_torque: bool = False,
+    recompute: bool = False,
   ):
     super().__init__(
       representation,
@@ -122,6 +124,7 @@ class ImpulseDynamics(Dynamics):
     )
     self.solved_friction = solved_friction
     self.detach_torque = detach_torque
+    self.recompute = recompute
 
   def forward(
     self,
@@ -153,7 +156,11 @@ class ImpulseDynamics(Dynamics):
     ]
     if self.terrain_dim > 0:
       inputs.append(terrain_feat)
-    y = self.mlp(torch.cat(inputs, dim=-1))
+    x_in = torch.cat(inputs, dim=-1)
+    if self.recompute and not self.training and torch.is_grad_enabled():
+      y = checkpoint(self.mlp, x_in, use_reentrant=False, preserve_rng_state=False)
+    else:
+      y = self.mlp(x_in)
     residual = y[:, : self.prediction_dim]
     split = self.prediction_dim + NUM_CONTACTS * PARAMS
     params = y[:, self.prediction_dim : split].unflatten(-1, (NUM_CONTACTS, PARAMS))

@@ -96,3 +96,18 @@ def test_detach_torque_only_cuts_the_gradient_in_eval_mode():
       assert torch.equal(full[1], cut[1])
     else:
       assert cut[1].abs().max() == 0
+
+
+def test_recompute_keeps_predictions_and_gradients():
+  rep, probe, dyn = _setup()
+  torch.nn.init.normal_(dyn.mlp[-1].weight, std=0.1)
+  dyn.eval()
+  state, xi = _state(box_z=0.1, pad1_x=-0.1 + 0.1 + 0.01)
+  results = []
+  for recompute in (False, True):
+    dyn.recompute = recompute
+    leaf = state.clone().requires_grad_(True)
+    _, next_rep, _, _ = _step(rep, probe, dyn, leaf, xi)
+    results.append((next_rep.detach(), torch.autograd.grad(next_rep.sum(), leaf)[0]))
+  assert results[0][1].abs().max() > 0
+  torch.testing.assert_close(results[0], results[1])

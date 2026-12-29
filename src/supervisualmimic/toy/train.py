@@ -63,6 +63,9 @@ class ToyTrainCfg:
   """With ``impulse``: pad friction from a no-slip solve capped at mu*N, no box residual."""
   detach_torque: bool = False
   """With ``impulse``: no gradient through the box contact torque in imagination."""
+  recompute: bool = False
+  """With ``impulse``: recompute the world model's activations in the imagination's
+  backward instead of storing them (less memory, one more forward)."""
   p_squeezed: float = 0.5
   """Share of episodes that start with the box squeezed between the pads."""
   episode_length_s: float = 10.0
@@ -355,7 +358,13 @@ def build_dynamics(
   if cfg.impulse:
     assert cfg.probes, "the contact-force world model reads the probe features"
     return ImpulseDynamics(
-      *args, xi_low, xi_high, probe.table, cfg.solved_friction, cfg.detach_torque
+      *args,
+      xi_low,
+      xi_high,
+      probe.table,
+      cfg.solved_friction,
+      cfg.detach_torque,
+      cfg.recompute,
     ).to(xi_low.device)
   return Dynamics(*args).to(xi_low.device)
 
