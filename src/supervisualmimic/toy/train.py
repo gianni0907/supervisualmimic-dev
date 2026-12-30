@@ -66,6 +66,9 @@ class ToyTrainCfg:
   recompute: bool = False
   """With ``impulse``: recompute the world model's activations in the imagination's
   backward instead of storing them (less memory, one more forward)."""
+  spread_contact: bool = False
+  """With ``impulse``: each pad's force acts at the average of 5x5 points per pad face,
+  weighted by their gap to the box, instead of at the closest point."""
   p_squeezed: float = 0.5
   """Share of episodes that start with the box squeezed between the pads."""
   episode_length_s: float = 10.0
@@ -365,6 +368,7 @@ def build_dynamics(
       cfg.solved_friction,
       cfg.detach_torque,
       cfg.recompute,
+      cfg.spread_contact,
     ).to(xi_low.device)
   return Dynamics(*args).to(xi_low.device)
 

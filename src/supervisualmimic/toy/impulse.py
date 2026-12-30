@@ -30,7 +30,12 @@ from supervisualmimic.learners.learner_utils import _optimize_step
 from supervisualmimic.learners.wm_learner import WorldModelLearner
 from supervisualmimic.models import Dynamics, build_mlp
 from supervisualmimic.terrain.boxes import signed_distance
-from supervisualmimic.terrain.dynamic_box import box_points, pad_box_distance, yaw_quat
+from supervisualmimic.terrain.dynamic_box import (
+  box_points,
+  box_sdf,
+  pad_box_distance,
+  yaw_quat,
+)
 from supervisualmimic.toy.env_cfg import PAD_HALF_SIZE, pad_pose
 
 GATE_EPS, GATE_TAU = 0.01, 0.005
@@ -47,6 +52,8 @@ PARAMS = 8
 PAD_DOF = 4
 """Pad increments driven by its wrench: velocity (3), yaw rate."""
 GRAVITY = 9.81
+SPREAD_TAU = 0.0005
+"""Gap (m) over which a pad point's share of the contact force drops by e."""
 
 
 def contact_geometry(
@@ -55,15 +62,26 @@ def contact_geometry(
   xi: torch.Tensor,
   pad_half: torch.Tensor,
   table: torch.Tensor,
+  pad_grid: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
   """Gap d (B, 16), unit direction n of the normal force on the box (B, 16, 3) and
-  contact point x (B, 16, 3): pad 1, pad 2, then the box's 14 points vs the scene."""
+  contact point x (B, 16, 3): pad 1, pad 2, then the box's 14 points vs the scene.
+  ``pad_grid`` (P, 3), pad frame: the pads' x is the average of these points on the
+  box, weighted by how close each is to it."""
   num = aux.shape[0]
   pos, yaw = pad_pose(joint_pos)
   half = 0.5 * xi[:, :3]
   d_pb, n_pb, x_pb = pad_box_distance(
     pos, yaw_quat(yaw), pad_half.expand(num, 2, 3), aux[:, :3], aux[:, 3:7], half
   )
+  if pad_grid is not None:
+    rot = matrix_from_quat(yaw_quat(yaw))
+    pts = pos.unsqueeze(2) + torch.einsum("bkij,pj->bkpi", rot, pad_grid)
+    gap, normal = box_sdf(
+      pts, aux[:, None, None, :3], aux[:, None, None, 3:7], half[:, None, None]
+    )
+    share = torch.softmax(-gap / SPREAD_TAU, -1).unsqueeze(-1)
+    x_pb = (share * (pts - gap.unsqueeze(-1) * normal)).sum(-2)
   points = box_points(aux[:, :3], aux[:, 3:7], half)
   d_bs, n_bs = signed_distance(
     points, table.expand(num, -1)[:, None].expand(-1, 14, -1)
@@ -93,6 +111,7 @@ class ImpulseDynamics(Dynamics):
     solved_friction: bool = False,
     detach_torque: bool = False,
     recompute: bool = False,
+    spread_contact: bool = False,
   ):
     super().__init__(
       representation,
@@ -125,6 +144,12 @@ class ImpulseDynamics(Dynamics):
     self.solved_friction = solved_friction
     self.detach_torque = detach_torque
     self.recompute = recompute
+    grid = torch.linspace(-1.0, 1.0, 5, device=table.device)
+    faces = torch.tensor([-1.0, 1.0], device=table.device)
+    points = torch.cartesian_prod(faces, grid, grid) * self.pad_half
+    self.register_buffer(
+      "pad_grid", points if spread_contact else None, persistent=False
+    )
 
   def forward(
     self,
@@ -168,7 +193,9 @@ class ImpulseDynamics(Dynamics):
 
     xi = self.xi_low + 0.5 * (sim_ctx + 1.0) * (self.xi_high - self.xi_low)
     joint_pos = self._joint_pos(rep_state)
-    d, n, x = contact_geometry(aux_state, joint_pos, xi, self.pad_half, self.table)
+    d, n, x = contact_geometry(
+      aux_state, joint_pos, xi, self.pad_half, self.table, self.pad_grid
+    )
     prob = torch.sigmoid((GATE_EPS - d) / GATE_TAU) * torch.sigmoid(params[..., 0])
     magnitude = prob * F.softplus(params[..., 1]) * F0
     t = params[..., 2:5]

@@ -1,6 +1,6 @@
 import torch
 
-from supervisualmimic.toy.impulse import ImpulseDynamics
+from supervisualmimic.toy.impulse import ImpulseDynamics, contact_geometry
 from supervisualmimic.toy.representation import ToyBoxRepresentation
 from supervisualmimic.toy.train import TABLE, XI_HIGH, XI_LOW, ToyProbe
 
@@ -111,3 +111,25 @@ def test_recompute_keeps_predictions_and_gradients():
     results.append((next_rep.detach(), torch.autograd.grad(next_rep.sum(), leaf)[0]))
   assert results[0][1].abs().max() > 0
   torch.testing.assert_close(results[0], results[1])
+
+
+def test_spread_contact_point_follows_the_pressing_side():
+  _, _, dyn = _setup()
+  grid = torch.cartesian_prod(
+    torch.tensor([-1.0, 1.0]), torch.linspace(-1, 1, 5), torch.linspace(-1, 1, 5)
+  )
+  grid = grid * dyn.pad_half
+  state, xi = _state(box_z=0.1, pad1_x=0.01)
+
+  def point(yaw: float, pad_y: float = 0.0) -> torch.Tensor:
+    s = state.clone()
+    s[0, 8], s[0, 10] = pad_y, yaw
+    return contact_geometry(s[:, :7], s[:, 7:15], xi, dyn.pad_half, dyn.table, grid)[2][
+      0, 0
+    ]
+
+  # Flat: the pad center on the box's +x face. Tilted: near the pressing edge.
+  torch.testing.assert_close(point(0.0), torch.tensor([0.0, 0.0, 0.1]))
+  assert point(0.1)[1] > 0.025 and point(-0.1)[1] < -0.025
+  # Half off the box (edge at y = 0.1): only the part on the box counts.
+  assert 0.08 < point(0.0, pad_y=0.1)[1] < 0.1
