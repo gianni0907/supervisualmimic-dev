@@ -1,0 +1,286 @@
+"""PPO baseline of the two-pad toy: same env, actor, observations and reward as
+``toy/train.py``, trained on simulator rollouts without a world model.
+
+  uv run python -m supervisualmimic.toy.ppo --num-envs 4096
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import tyro
+import wandb
+from mjlab.envs import ManagerBasedRlEnv
+from tensordict import TensorDict
+
+from supervisualmimic.learners.ppo import Ppo, PpoCfg
+from supervisualmimic.models import _CudaGraphNormalization, build_mlp
+from supervisualmimic.toy.env_cfg import pad_pose, toy_env_cfg
+from supervisualmimic.toy.representation import ToyBoxRepresentation
+from supervisualmimic.toy.train import (
+  NUM_ACTIONS,
+  XI_HIGH,
+  XI_LOW,
+  Actor,
+  ToyProbe,
+  _init_wandb,
+  _log_video,
+  _sample_goal,
+  actor_input,
+  lift_reward_terms,
+)
+
+
+@dataclass
+class ToyPpoCfg:
+  num_envs: int = 4096
+  max_iterations: int = 5000
+  num_steps_per_env: int = 24
+  """Control steps of every env between two updates."""
+  p_squeezed: float = 0.5
+  """Share of episodes that start with the box squeezed between the pads."""
+  episode_length_s: float = 10.0
+  actor_hidden_dims: tuple[int, ...] = (512, 256, 128)
+  critic_hidden_dims: tuple[int, ...] = (256, 128)
+  action_rate: float = 0.03
+  """Weight of the action-rate penalty."""
+  flush_weight: float = 1.0
+  """Weight of the flush-grasp term."""
+  cap_contact: bool = True
+  """The contact term counts a pad pressed into the box as touching it."""
+  squeeze_weight: float = 1.0
+  """Weight of the penalty on squeeze above ``squeeze_margin`` times the minimum."""
+  squeeze_margin: float = 2.0
+  log_interval: int = 10
+  save_interval: int = 250
+  video_interval: int = 500
+  """Iterations between videos of env 0 (0: no videos)."""
+  video_steps: int = 250
+  wandb_project: str = "supervisualmimic-toy"
+  run_name: str | None = None
+  device: str = "cuda:0"
+  ppo: PpoCfg = field(
+    default_factory=lambda: PpoCfg(init_noise_std=0.5, entropy_coef=0.0)
+  )
+
+
+class Critic(nn.Module):
+  """Normalized MLP from the privileged observation to the value."""
+
+  def __init__(self, obs_dim: int, hidden_dims: tuple[int, ...]) -> None:
+    super().__init__()
+    self.norm = _CudaGraphNormalization(obs_dim)
+    self.norm.eval()
+    self.mlp = build_mlp(obs_dim, hidden_dims, 1)
+
+  def forward(self, obs: torch.Tensor) -> torch.Tensor:
+    return self.mlp(self.norm(obs))
+
+  def update_normalization(self, x: torch.Tensor) -> None:
+    self.norm.train()
+    self.norm.update(x)
+    self.norm.eval()
+
+
+def squeeze_minimum(xi: torch.Tensor) -> torch.Tensor:
+  """Squeeze per pad (N) whose friction just carries the box: m g / (2 mu)."""
+  return 9.81 * xi[:, 3] / (2.0 * xi[:, 5])
+
+
+def squeeze_penalty(
+  squeeze: torch.Tensor, contact: torch.Tensor, xi: torch.Tensor, margin: float
+) -> torch.Tensor:
+  """Squeeze above ``margin`` times the minimum, in units of one motor's limit (60 N);
+  zero unless both pads touch the box."""
+  excess = (squeeze - margin * squeeze_minimum(xi)).clamp(min=0.0) / 60.0
+  return excess * (contact[:, :2] > 0.5).all(-1)
+
+
+def pad_squeeze(
+  joint_pos: torch.Tensor, contact: torch.Tensor, xi: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Mean pad force along the pad normals (N), its ratio to ``squeeze_minimum``, and
+  whether both pads hold the box off the floor, per env."""
+  yaw = pad_pose(joint_pos)[1]
+  normal = torch.stack([torch.cos(yaw), torch.sin(yaw)], -1)
+  force = contact[:, 3:9].unflatten(-1, (2, 3))[..., :2]
+  squeeze = (force * normal).sum(-1).abs().mean(-1)
+  found = contact[:, :3] > 0.5
+  return (
+    squeeze,
+    squeeze / squeeze_minimum(xi),
+    found[:, 0] & found[:, 1] & ~found[:, 2],
+  )
+
+
+def train(cfg: ToyPpoCfg) -> None:
+  device = cfg.device
+  env = ManagerBasedRlEnv(
+    toy_env_cfg(cfg.num_envs, cfg.p_squeezed, cfg.episode_length_s),
+    device=device,
+    render_mode="rgb_array" if cfg.video_interval > 0 else None,
+  )
+  rep = ToyBoxRepresentation(device).to(device)
+  rep.dt = env.step_dt
+  probe = ToyProbe(device, pad_corners=False)
+  xi_low = torch.tensor(XI_LOW, device=device)
+  xi_high = torch.tensor(XI_HIGH, device=device)
+  actor_dim = rep.rep_state_dim + 1
+  critic_dim = actor_dim + len(XI_LOW) + probe.dim
+  actor = Actor(actor_dim, cfg.actor_hidden_dims).to(device)
+  critic = Critic(critic_dim, cfg.critic_hidden_dims).to(device)
+  ppo = Ppo(actor, critic, NUM_ACTIONS, cfg.ppo, device)
+
+  log_dir = Path("logs", "toy_ppo", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+  log_dir.mkdir(parents=True, exist_ok=False)
+  (log_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
+  _init_wandb(cfg, log_dir)
+  print(f"[INFO] Logging to {log_dir}")
+
+  obs, _ = env.reset()
+  # Spread the first episode ends so episodes do not end in lockstep.
+  env.episode_length_buf = torch.randint_like(
+    env.episode_length_buf, env.max_episode_length
+  )
+  goal = _sample_goal(cfg.num_envs, device)
+  last_ok = torch.zeros(cfg.num_envs, device=device)
+  sums: dict[str, torch.Tensor] = {}
+  frames: list | None = None
+
+  def add(name: str, value: torch.Tensor, mask: torch.Tensor) -> None:
+    """Accumulate the sum and count of ``value`` over ``mask``."""
+    entry = torch.stack([(value * mask).sum(), mask.float().sum()])
+    sums[name] = sums.get(name, 0.0) + entry
+
+  def read() -> tuple[torch.Tensor, torch.Tensor]:
+    """Actor and critic observations of the envs as they are now."""
+    state, xi = obs["full_state"], obs["sim_context"]
+    rep_state = rep.represent(state)
+    probes = probe(rep.extract_aux_state(state), rep.joint_pos(rep_state), xi)
+    actor_obs = actor_input(rep_state, goal, probes, False)
+    sim_ctx = 2.0 * (xi - xi_low) / (xi_high - xi_low) - 1.0
+    return actor_obs, torch.cat([actor_obs, sim_ctx, probes], -1)
+
+  @torch.no_grad()
+  def collect() -> TensorDict:
+    """A time-major rollout; the normalizers take it in at the end."""
+    nonlocal obs, goal, last_ok
+    steps = []
+    for _ in range(cfg.num_steps_per_env):
+      actor_obs, critic_obs = read()
+      actor_td = TensorDict({"actor": actor_obs}, batch_size=[cfg.num_envs])
+      mean = actor(actor_td)
+      sample = ppo.explore(mean)
+      action = sample.clamp(-1.0, 1.0)
+      prev_action = env.action_manager.action.clone()
+      xi = obs["sim_context"]
+      obs, _, terminated, truncated, _ = env.step(action)
+      if frames is not None:
+        frames.append(env.render())
+      dones = terminated | truncated
+      alive = ~dones
+      rep_state = rep.represent(obs["full_state"])
+      joint_pos = rep.joint_pos(rep_state)
+      probes = probe(rep.extract_aux_state(obs["full_state"]), joint_pos, xi)
+      if cfg.cap_contact:
+        # Columns 0-1: scaled pad-box distances, negative inside the box.
+        probes = torch.cat([probes[:, :2].clamp(min=0.0), probes[:, 2:]], -1)
+      terms, lift = lift_reward_terms(
+        rep_state,
+        probes,
+        goal,
+        xi,
+        action,
+        prev_action,
+        cfg.action_rate,
+        cfg.flush_weight,
+      )
+      squeeze, ratio, held = pad_squeeze(joint_pos, obs["contact"], xi)
+      if cfg.squeeze_weight > 0:
+        terms["squeeze"] = -cfg.squeeze_weight * squeeze_penalty(
+          squeeze, obs["contact"], xi, cfg.squeeze_margin
+        )
+      # A done env already shows its next episode, so its last step earns nothing.
+      reward = sum(terms.values()) * alive
+      steps.append(
+        TensorDict(
+          {
+            "obs": actor_td,
+            "reward": reward * env.step_dt,
+            "done": dones,
+            "truncated": truncated & ~terminated,
+            **ppo.record(mean, sample, critic_obs),
+          },
+          batch_size=[cfg.num_envs],
+        )
+      )
+      error = (lift - goal[:, 0]).abs()
+      held = held & alive
+      add("Sim/reward", reward, alive)
+      add("Sim/lift_error_cm", 100.0 * error, alive)
+      add("Sim/success", (error < 0.02).float(), alive)
+      add("Sim/held", held.float(), alive)
+      add("Sim/box_out", (terminated & ~truncated).float(), torch.ones_like(alive))
+      add("Force/squeeze_N", squeeze, held)
+      add("Force/squeeze_over_minimum", ratio, held)
+      for name, value in terms.items():
+        add(f"Reward/{name}", value, alive)
+      # Success = within 2 cm of the goal at the episode's end.
+      add("Episode/success", last_ok, dones)
+      last_ok = (error < 0.02).float()
+      goal = torch.where(dones[:, None], _sample_goal(cfg.num_envs, device), goal)
+    rollout = torch.stack(steps)
+    actor.update_normalization(rollout["obs", "actor"].flatten(0, 1))
+    critic.update_normalization(rollout["critic_obs"].flatten(0, 1))
+    return rollout
+
+  # One rollout for the normalizers alone.
+  collect()
+  sums.clear()
+  start = time.time()
+  for it in range(cfg.max_iterations):
+    if cfg.video_interval > 0 and it % cfg.video_interval == 0 and frames is None:
+      frames = []
+    rollout = collect()
+    with torch.no_grad():
+      last_value = critic(read()[1]).squeeze(-1)
+    logs = ppo.update(rollout, last_value)
+
+    if frames is not None and len(frames) >= cfg.video_steps:
+      _log_video(frames, log_dir / f"video_{it:06d}.mp4", round(1.0 / env.step_dt), it)
+      frames = None
+
+    if it % cfg.log_interval == 0 and it > 0:
+      row = {k: float(v[0] / v[1].clamp(min=1.0)) for k, v in sums.items()}
+      row |= {f"Ppo/{k}": float(v) for k, v in logs.items()}
+      steps = cfg.log_interval * cfg.num_steps_per_env * cfg.num_envs
+      row["Perf/steps_per_s"] = steps / (time.time() - start)
+      wandb.log(row, step=it)
+      print(
+        f"it {it:6d}  sim reward {row['Sim/reward']:.3f}  "
+        f"success {row['Sim/success']:.2f}  episode success "
+        f"{row['Episode/success']:.2f}  lift err {row['Sim/lift_error_cm']:.1f} cm  "
+        f"squeeze {row['Force/squeeze_N']:.1f} N "
+        f"({row['Force/squeeze_over_minimum']:.1f}x)  std {row['Ppo/noise_std']:.2f}  "
+        f"{row['Perf/steps_per_s']:.0f} steps/s",
+        flush=True,
+      )
+      sums.clear()
+      start = time.time()
+    if it % cfg.save_interval == 0 or it == cfg.max_iterations - 1:
+      torch.save(actor.state_dict(), log_dir / "actor.pt")
+      torch.save(critic.state_dict(), log_dir / "critic.pt")
+      torch.save(ppo.log_std.detach(), log_dir / "log_std.pt")
+
+  env.close()
+  wandb.finish()
+
+
+if __name__ == "__main__":
+  train(tyro.cli(ToyPpoCfg))
