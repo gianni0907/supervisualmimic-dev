@@ -57,6 +57,8 @@ class ToyPpoCfg:
   squeeze_weight: float = 1.0
   """Weight of the penalty on squeeze above ``squeeze_margin`` times the minimum."""
   squeeze_margin: float = 2.0
+  squeeze_ramp: tuple[int, int] = (500, 1500)
+  """Iterations between which the squeeze penalty grows from zero to its full weight."""
   log_interval: int = 10
   save_interval: int = 250
   video_interval: int = 500
@@ -64,6 +66,8 @@ class ToyPpoCfg:
   video_steps: int = 250
   wandb_project: str = "supervisualmimic-toy"
   run_name: str | None = None
+  seed: int = 42
+  """Seed of every random generator: env, networks and exploration."""
   device: str = "cuda:0"
   ppo: PpoCfg = field(
     default_factory=lambda: PpoCfg(init_noise_std=0.5, entropy_coef=0.0)
@@ -102,15 +106,32 @@ def squeeze_penalty(
   return excess * (contact[:, :2] > 0.5).all(-1)
 
 
-def pad_squeeze(
-  joint_pos: torch.Tensor, contact: torch.Tensor, xi: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-  """Mean pad force along the pad normals (N), its ratio to ``squeeze_minimum``, and
-  whether both pads hold the box off the floor, per env."""
+def ramp(it: int, start: int, end: int) -> float:
+  """Linear from 0 at iteration ``start`` to 1 at ``end``."""
+  return min(max((it - start) / max(end - start, 1), 0.0), 1.0)
+
+
+def touched_normals(probes: torch.Tensor) -> torch.Tensor:
+  """World normal of the box surface closest to each pad (B, 2, 3)."""
+  return probes[:, 2:8].unflatten(-1, (2, 3))
+
+
+def broad_face_alignment(
+  joint_pos: torch.Tensor, normals: torch.Tensor
+) -> torch.Tensor:
+  """Per pad (B, 2): |cos| of the angle between its broad face's normal and the touched
+  box surface's normal."""
   yaw = pad_pose(joint_pos)[1]
-  normal = torch.stack([torch.cos(yaw), torch.sin(yaw)], -1)
-  force = contact[:, 3:9].unflatten(-1, (2, 3))[..., :2]
-  squeeze = (force * normal).sum(-1).abs().mean(-1)
+  return (torch.cos(yaw) * normals[..., 0] + torch.sin(yaw) * normals[..., 1]).abs()
+
+
+def pad_squeeze(
+  normals: torch.Tensor, contact: torch.Tensor, xi: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Mean pad force along the touched box surface's normal (N), its ratio to
+  ``squeeze_minimum``, and whether both pads hold the box off the floor, per env."""
+  force = contact[:, 3:9].unflatten(-1, (2, 3))
+  squeeze = (force * normals).sum(-1).abs().mean(-1)
   found = contact[:, :3] > 0.5
   return (
     squeeze,
@@ -121,8 +142,10 @@ def pad_squeeze(
 
 def train(cfg: ToyPpoCfg) -> None:
   device = cfg.device
+  env_cfg = toy_env_cfg(cfg.num_envs, cfg.p_squeezed, cfg.episode_length_s)
+  env_cfg.seed = cfg.seed
   env = ManagerBasedRlEnv(
-    toy_env_cfg(cfg.num_envs, cfg.p_squeezed, cfg.episode_length_s),
+    env_cfg,
     device=device,
     render_mode="rgb_array" if cfg.video_interval > 0 else None,
   )
@@ -168,7 +191,7 @@ def train(cfg: ToyPpoCfg) -> None:
     return actor_obs, torch.cat([actor_obs, sim_ctx, probes], -1)
 
   @torch.no_grad()
-  def collect() -> TensorDict:
+  def collect(squeeze_weight: float) -> TensorDict:
     """A time-major rollout; the normalizers take it in at the end."""
     nonlocal obs, goal, last_ok
     steps = []
@@ -188,6 +211,7 @@ def train(cfg: ToyPpoCfg) -> None:
       rep_state = rep.represent(obs["full_state"])
       joint_pos = rep.joint_pos(rep_state)
       probes = probe(rep.extract_aux_state(obs["full_state"]), joint_pos, xi)
+      normals = touched_normals(probes)
       if cfg.cap_contact:
         # Columns 0-1: scaled pad-box distances, negative inside the box.
         probes = torch.cat([probes[:, :2].clamp(min=0.0), probes[:, 2:]], -1)
@@ -200,12 +224,12 @@ def train(cfg: ToyPpoCfg) -> None:
         prev_action,
         cfg.action_rate,
         cfg.flush_weight,
+        alignment=broad_face_alignment(joint_pos, normals),
       )
-      squeeze, ratio, held = pad_squeeze(joint_pos, obs["contact"], xi)
-      if cfg.squeeze_weight > 0:
-        terms["squeeze"] = -cfg.squeeze_weight * squeeze_penalty(
-          squeeze, obs["contact"], xi, cfg.squeeze_margin
-        )
+      squeeze, ratio, held = pad_squeeze(normals, obs["contact"], xi)
+      terms["squeeze"] = -squeeze_weight * squeeze_penalty(
+        squeeze, obs["contact"], xi, cfg.squeeze_margin
+      )
       # A done env already shows its next episode, so its last step earns nothing.
       reward = sum(terms.values()) * alive
       steps.append(
@@ -241,13 +265,13 @@ def train(cfg: ToyPpoCfg) -> None:
     return rollout
 
   # One rollout for the normalizers alone.
-  collect()
+  collect(0.0)
   sums.clear()
   start = time.time()
   for it in range(cfg.max_iterations):
     if cfg.video_interval > 0 and it % cfg.video_interval == 0 and frames is None:
       frames = []
-    rollout = collect()
+    rollout = collect(cfg.squeeze_weight * ramp(it, *cfg.squeeze_ramp))
     with torch.no_grad():
       last_value = critic(read()[1]).squeeze(-1)
     logs = ppo.update(rollout, last_value)
