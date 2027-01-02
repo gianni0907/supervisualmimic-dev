@@ -11,17 +11,20 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 import torch
 import torch.nn as nn
 import tyro
 import wandb
 from mjlab.envs import ManagerBasedRlEnv
+from mjlab.utils.lab_api.math import matrix_from_quat
 from tensordict import TensorDict
 
 from supervisualmimic.learners.ppo import Ppo, PpoCfg
 from supervisualmimic.models import _CudaGraphNormalization, build_mlp
-from supervisualmimic.toy.env_cfg import pad_pose, toy_env_cfg
+from supervisualmimic.terrain.dynamic_box import box_sdf
+from supervisualmimic.toy.env_cfg import PAD_HALF_SIZE, pad_pose, toy_env_cfg
 from supervisualmimic.toy.representation import ToyBoxRepresentation
 from supervisualmimic.toy.train import (
   NUM_ACTIONS,
@@ -32,7 +35,6 @@ from supervisualmimic.toy.train import (
   _init_wandb,
   _log_video,
   _sample_goal,
-  actor_input,
   lift_reward_terms,
 )
 
@@ -46,6 +48,9 @@ class ToyPpoCfg:
   p_squeezed: float = 0.5
   """Share of episodes that start with the box squeezed between the pads."""
   episode_length_s: float = 10.0
+  policy_input: Literal["pose", "pose_size", "contact"] = "pose"
+  """What the policy sees besides the pads and the goal: box pose and velocity, the same
+  plus the box side lengths, or ``contact_input``."""
   actor_hidden_dims: tuple[int, ...] = (512, 256, 128)
   critic_hidden_dims: tuple[int, ...] = (256, 128)
   action_rate: float = 0.03
@@ -90,6 +95,72 @@ class Critic(nn.Module):
     self.norm.train()
     self.norm.update(x)
     self.norm.eval()
+
+
+def contact_input(
+  state: torch.Tensor, xi: torch.Tensor, goal: torch.Tensor
+) -> torch.Tensor:
+  """Policy observation (B, 51) without the box pose or size: pad positions, velocities
+  and target offsets (24), goal (1), then per pad the distances from its center and 4
+  corners to the surface (10), the closest surface normal (6) and that surface point's
+  velocity relative to the pad (6), in the pad frame, and the object center from the
+  pads' midpoint (3) and lowest point's height (1), in the world frame."""
+  box_pos, box_quat, joints = state[:, :3], state[:, 3:7], state[:, 7:15]
+  box_vel, box_spin, joint_vel = state[:, 15:18], state[:, 18:21], state[:, 21:29]
+  half = 0.5 * xi[:, :3]
+  pos, yaw = pad_pose(joints)
+  cos, sin, zero = torch.cos(yaw), torch.sin(yaw), torch.zeros_like(yaw)
+  # Pad axes in the world frame, one per row.
+  pad_x = torch.stack([cos, sin, zero], -1)
+  pad_y = torch.stack([-sin, cos, zero], -1)
+  pad_z = torch.stack([zero, zero, zero + 1.0], -1)
+  axes = torch.stack([pad_x, pad_y, pad_z], -2)
+  _, hy, hz = PAD_HALF_SIZE
+  corners = [[0, 0, 0], [0, hy, hz], [0, hy, -hz], [0, -hy, hz], [0, -hy, -hz]]
+  points = pos[:, :, None] + state.new_tensor(corners) @ axes
+  dist, normal = box_sdf(
+    points, box_pos[:, None, None], box_quat[:, None, None], half[:, None, None]
+  )
+  normal = normal[:, :, 0]
+  surface = pos - dist[:, :, :1] * normal
+  pad_vel, yaw_rate = pad_pose(joint_vel)
+  spin = box_spin[:, None].expand(-1, 2, -1)
+  slip = box_vel[:, None] + torch.cross(spin, surface - box_pos[:, None], dim=-1)
+  slip = (
+    slip - pad_vel - torch.cross(yaw_rate[..., None] * pad_z, surface - pos, dim=-1)
+  )
+  lowest = box_pos[:, 2] - (matrix_from_quat(box_quat)[:, 2].abs() * half).sum(-1)
+  return torch.cat(
+    [
+      joints,
+      joint_vel,
+      state[:, 29:37],
+      goal,
+      dist.flatten(1),
+      (axes @ normal[..., None]).flatten(1),
+      (axes @ slip[..., None]).flatten(1),
+      box_pos - pos.mean(1),
+      lowest[:, None],
+    ],
+    -1,
+  )
+
+
+def policy_obs(
+  kind: str,
+  state: torch.Tensor,
+  rep_state: torch.Tensor,
+  xi: torch.Tensor,
+  goal: torch.Tensor,
+) -> torch.Tensor:
+  """Policy observation of the option ``kind`` of ``ToyPpoCfg.policy_input``."""
+  if kind == "contact":
+    return contact_input(state, xi, goal)
+  parts = [rep_state, goal] + ([xi[:, :3]] if kind == "pose_size" else [])
+  return torch.cat(parts, -1)
+
+
+POLICY_INPUT_DIM = {"pose": 44, "pose_size": 47, "contact": 51}
 
 
 def squeeze_minimum(xi: torch.Tensor) -> torch.Tensor:
@@ -154,8 +225,8 @@ def train(cfg: ToyPpoCfg) -> None:
   probe = ToyProbe(device, pad_corners=False)
   xi_low = torch.tensor(XI_LOW, device=device)
   xi_high = torch.tensor(XI_HIGH, device=device)
-  actor_dim = rep.rep_state_dim + 1
-  critic_dim = actor_dim + len(XI_LOW) + probe.dim
+  actor_dim = POLICY_INPUT_DIM[cfg.policy_input]
+  critic_dim = rep.rep_state_dim + 1 + len(XI_LOW) + probe.dim
   actor = Actor(actor_dim, cfg.actor_hidden_dims).to(device)
   critic = Critic(critic_dim, cfg.critic_hidden_dims).to(device)
   ppo = Ppo(actor, critic, NUM_ACTIONS, cfg.ppo, device)
@@ -186,9 +257,9 @@ def train(cfg: ToyPpoCfg) -> None:
     state, xi = obs["full_state"], obs["sim_context"]
     rep_state = rep.represent(state)
     probes = probe(rep.extract_aux_state(state), rep.joint_pos(rep_state), xi)
-    actor_obs = actor_input(rep_state, goal, probes, False)
+    actor_obs = policy_obs(cfg.policy_input, state, rep_state, xi, goal)
     sim_ctx = 2.0 * (xi - xi_low) / (xi_high - xi_low) - 1.0
-    return actor_obs, torch.cat([actor_obs, sim_ctx, probes], -1)
+    return actor_obs, torch.cat([rep_state, goal, sim_ctx, probes], -1)
 
   @torch.no_grad()
   def collect(squeeze_weight: float) -> TensorDict:
